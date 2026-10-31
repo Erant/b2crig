@@ -41,7 +41,10 @@ def contact_targets(body: MHRBody, Jr: np.ndarray, fps: float, v_max: float = 0.
                 j = i
                 while j < T and contact[j]:
                     j += 1
-                A2[i:j] = A[i:j].mean(0); T2[i:j] = Tt[i:j].mean(0)
+                # The toe is held at its mean position, the ankle behind it at the segment's MEDIAN ankle->toe
+                # vector: the mean included the heel-rise frames at both ends of a stance, pitching the held foot
+                # 4-9 deg toes-down of the flat mid-stance one (GaussGame's brawler walks).
+                T2[i:j] = Tt[i:j].mean(0); A2[i:j] = T2[i:j] - np.median(Tt[i:j] - A[i:j], axis=0)
                 lift = T2[i:j, 1].min() - (J0[walk.TOE[f]][1])   # planted toes sit at their canonical height
                 A2[i:j, 1] -= lift; T2[i:j, 1] -= lift
                 i = j
