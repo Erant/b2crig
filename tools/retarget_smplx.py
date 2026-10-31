@@ -101,15 +101,43 @@ def min_rotation(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 ORIENT = [("pelvis", JOINT["pelvis"], 2.0), ("spine3", JOINT["spine3"], 1.0), ("head", JOINT["head"], 1.0)]
 
 
-def standing_foot(Jz: np.ndarray, Jc: np.ndarray, ankle: int, ball: int) -> np.ndarray:
+def standing_foot(Jz: np.ndarray, Jc: np.ndarray, ankle: int, ball: int, lift: float = 0.0,
+                  heading: np.ndarray | None = None) -> np.ndarray:
     """The foot's unit ankle->ball direction standing flat: the zero pose's heading (Jz, facing +Z) at the pitch of
-    the subject's capture (Jc, standing on the floor in its own shoes). MHR's zero-pose foot points 21-26 deg below
-    horizontal; the crew subjects' flat work boots stand at 9-11, fighter1's heeled boots at 21-23 (GaussGame)."""
+    the subject's capture (Jc, standing on the floor in its own shoes), raised by `lift` (rad). MHR's zero-pose foot
+    points 21-26 deg below horizontal; the crew subjects' flat work boots stand at 9-11, fighter1's heeled boots at
+    21-23, the brawler ring girls' stilettos at 31-32 (GaussGame)."""
     m, c = Jz[ball] - Jz[ankle], Jc[ball] - Jc[ankle]
-    h = m * np.array([1.0, 0.0, 1.0])
+    # The heading is the source rest foot's when given: MHR's zero-pose foot splays ~6 deg outward on every subject,
+    # which turning by the source's ankle rotation would add to the source's own toe-out (GaussGame).
+    h = (heading if heading is not None else m) * np.array([1.0, 0.0, 1.0])
     h /= np.linalg.norm(h)
-    e = np.arcsin(np.clip(c[1] / np.linalg.norm(c), -1, 1))
+    e = np.arcsin(np.clip(c[1] / np.linalg.norm(c), -1, 1)) + lift
     return h * np.cos(e) + np.array([0.0, np.sin(e), 0.0])
+
+
+def planted_pitch(sk: SX.Skel, Sj: np.ndarray, Sr: np.ndarray, side: str, floor: float) -> float:
+    """The source foot's pitch from its rest while planted (rad, negative = toes down; 0 when it is never planted):
+    the median over the frames its ball (ToeBase / SMPL-X foot) is on the floor and still. Mixamo's female catwalks
+    and sexy walk stand on the balls of their feet as if in heels, 21-33 deg below the bind pose's foot (its flat
+    walks 0-2)."""
+    SJ = sk.J
+    a, b = SJ[f"{side}_ankle"], SJ[f"{side}_foot"]
+    d0 = sk.rest_joints[b] - sk.rest_joints[a]
+    d0 = d0 / np.linalg.norm(d0)
+    rest_h = sk.rest_joints[b, 1] - (sk.rest_joints[SJ["pelvis"], 1] - sk.rest_pelvis_height)
+    speed = np.r_[0.0, np.linalg.norm(np.diff(Sj[:, b][:, [0, 2]], axis=0), axis=1)] * sk.fps
+    on = (Sj[:, b, 1] < floor + rest_h + 0.02) & (speed < 0.2)
+    if on.sum() < max(5, 0.05 * len(Sj)):
+        return 0.0
+    d = Sr[on, a] @ d0
+    return float(np.median(np.arcsin(np.clip(d[:, 1], -1, 1))) - np.arcsin(d0[1]))
+
+
+def facing(J: np.ndarray) -> np.ndarray:
+    """Rotation about +Y turning a standing body's joints J (its hips line) to face +Z."""
+    d = J[JOINT["l_hip"]] - J[JOINT["r_hip"]]
+    return Rotation.from_rotvec([0, np.arctan2(d[2], d[0]), 0]).as_matrix()
 
 
 def yaw_to_front(R: np.ndarray) -> np.ndarray:
@@ -136,9 +164,16 @@ def build_targets(body: MHRBody, sk: SX.Skel, verbose: bool = True, fingers: boo
     # canonical stands with its legs apart, hips 7.6 cm under their straight height on b24be4. Scaling the pelvis
     # height by rest pelvis heights (0.92 there, for legs 12% LONGER than the dancer's) sank every planted foot 4-10 cm
     # into the floor, and the contact clean-up then folded the knee to lift it back out.)
+    # The zero pose keeps the capture's global rotation, so it faces where the subject stood: up to 18 deg off +Z
+    # (the brawlers). Its directions and orientations are the rest the targets are relative to, so they are turned to
+    # face +Z, and the root rotation starts from the source's turned by the same (Yz, below). Taken as it was, the
+    # pelvis, chest and head held the capture's yaw against limbs aimed straight ahead: the walk went sideways to
+    # the way the body faced, one foot turned out.
     with torch.no_grad():
         Pz = body.pose(torch.zeros(1, 130, device=dev))
     Jc, Vz = Pz.joints[0].cpu().numpy(), Pz.verts[0].cpu().numpy()
+    Yz = facing(Jc)
+    Jc, Vz = Jc @ Yz.T, Vz @ Yz.T
     Rs = sk.rest_joints
     mid = lambda J, r, l: (J[r] + J[l]) / 2
     stand_m = mid(Jc, JOINT["r_hip"], JOINT["l_hip"])[1] - Vz[:, 1].min()
@@ -175,18 +210,27 @@ def build_targets(body: MHRBody, sk: SX.Skel, verbose: bool = True, fingers: boo
         dl = np.einsum("tji,tj->ti", Rp, dS[:, i])                   # current direction in the parent's rest frame
         dS[:, i] = np.einsum("tij,tjk,k->ti", Rp, min_rotation(d0, dl), m0)
     # The feet are rest-relative too: the subject's own standing foot (standing_foot) turned by the source ankle's
-    # rotation from its rest, where every source stands flat. As world directions the source's ankle->ball line (a
-    # different landmark, steeper on Mixamo) pitched the foot: fighter1 stood with her heels 5-6 cm up, and against
-    # MHR's zero-pose foot the flat-booted crew stood 12-15 deg on their toes (heels 2.7-4.6 cm up in mx_idle).
+    # rotation from where the source's foot stands planted (planted_pitch: its rest, for most). As world directions
+    # the source's ankle->ball line (a different landmark, steeper on Mixamo) pitched the foot: fighter1 stood with
+    # her heels 5-6 cm up, and against MHR's zero-pose foot the flat-booted crew stood 12-15 deg on their toes (heels
+    # 2.7-4.6 cm up in mx_idle). From the bind pose, a catwalk's heel-height stance added to the subject's own: the
+    # barefoot and flat-booted brawlers walked on tiptoe, the ring girls' stilettos stood 63-65 deg steep. (A source
+    # that tiptoes all the time is flattened with them.)
+    lifts = {}
     for f in "rl":
         i = next(k for k, p in enumerate(pairs) if p[1] == (JOINT[f"{f}_ankle"], M_TOE[f]))
-        m0 = standing_foot(Jc, body.joints_canon, JOINT[f"{f}_ankle"], M_TOE[f])
+        lifts[f] = -min(planted_pitch(sk, Sj, Sr, f, floor_s), 0.0)
+        m0 = standing_foot(Jc, body.joints_canon @ Yz.T, JOINT[f"{f}_ankle"], M_TOE[f], lifts[f],
+                           heading=Rs[SJ[f"{f}_foot"]] - Rs[SJ[f"{f}_ankle"]])
         dS[:, i] = Sr[:, SJ[f"{f}_ankle"]] @ m0
+    if verbose and max(lifts.values()) > np.radians(2):
+        print("retarget: planted feet stand " + ", ".join(f"{f} {np.degrees(v):.0f}" for f, v in lifts.items())
+              + " deg toes-down from the source's rest: taken as flat")
     dS = torch.as_tensor(dS, dtype=torch.float32, device=dev)
     # rest-relative orientation targets: R_m(t) = R_s(t) R_m(rest). The rest is MHR's zero pose (upright, like the
     # source's), not the capture canonical: its head/chest tilt (3-18 deg) would be carried into every frame.
     with torch.no_grad():
-        Rm0 = body.pose(rom.to_body({}, body.body0)).rots[0]
+        Rm0 = torch.as_tensor(Yz, dtype=torch.float32, device=dev) @ body.pose(rom.to_body({}, body.body0)).rots[0]
     oj = [o[1] for o in ORIENT]
     Rt = torch.as_tensor(np.stack([Sr[:, SJ[o[0]]] for o in ORIENT], 1), dtype=torch.float32, device=dev) @ Rm0[oj][None]
     wo = torch.as_tensor([o[2] for o in ORIENT], dtype=torch.float32, device=dev)
@@ -200,7 +244,7 @@ def build_targets(body: MHRBody, sk: SX.Skel, verbose: bool = True, fingers: boo
         dF = torch.as_tensor(dF / np.linalg.norm(dF, axis=-1, keepdims=True), dtype=torch.float32, device=dev)
         fing = (dF, (torch.as_tensor([p[1][0] for p in fp], device=dev), torch.as_tensor([p[1][1] for p in fp], device=dev),
                      torch.as_tensor([p[2] for p in fp], dtype=torch.float32, device=dev)))
-    return dict(dS=dS, bones=(ma, mb, wb), Rt=Rt, orient=(oj, wo), pel_t=pel_t, R0=Sr[:, SJ["pelvis"]],
+    return dict(dS=dS, bones=(ma, mb, wb), Rt=Rt, orient=(oj, wo), pel_t=pel_t, R0=Sr[:, SJ["pelvis"]] @ Yz,
                 path_joints=(JOINT["r_hip"], JOINT["l_hip"]), radii=rom.capsule_radii(Vz, Jc, body.skin), fingers=fing)
 
 
