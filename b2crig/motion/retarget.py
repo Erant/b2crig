@@ -16,8 +16,10 @@ from . import io as MI
 from . import walk
 from .walk import fps_scale
 from ..rig.mhr import MHRBody, quat_xyzw_to_mat
-from ..rig.skeleton import HINGE_MIN, JOINT, ROT, TWISTS, body_index
+from ..rig.skeleton import FINGER_ROT, HINGE_MIN, JOINT, ROT, TWISTS, body_index
 
+W_COUPLE = 20.0
+FINGER_COUPLE = 0.8   # a finger's MCP flexion is held to at least this share of its PIP flexion (a natural grip)
 FINGER_CURL = 0.8   # rad: where ik_to_targets starts MHR's finger flexion slots
 
 
@@ -159,6 +161,11 @@ def ik_to_targets(body: MHRBody, dS: torch.Tensor, bones: tuple, Rt: torch.Tenso
             # turned 70-80 deg chasing them; from half-curled 3.7-3.9). Open hands uncurl from there just as well.
             flex = hi[hand_body + 6] > 1.5
             x[:, hand_col[flex]] = FINGER_CURL - b0[0, hand_body[flex]]
+        mcp_i = [body_index(FINGER_ROT[f"{s}_{f}_mcp"][2]) for s in "rl" for f in ("index", "middle", "ring", "pinky")]
+        pip_i = [body_index(FINGER_ROT[f"{s}_{f}_pip"][2]) for s in "rl" for f in ("index", "middle", "ring", "pinky")]
+        mcp_c = torch.as_tensor([int((free_idx == i).nonzero()) for i in mcp_i], device=dev)
+        pip_c = torch.as_tensor([int((free_idx == i).nonzero()) for i in pip_i], device=dev)
+        mcp_b, pip_b = b0[0, mcp_i], b0[0, pip_i]
     x.requires_grad_(True)
     # Root rotation = exp(delta) R0. (An absolute rotation vector breaks on a turning dancer: it wraps at |w| = pi and
     # is singular near 2 pi, where a 3 deg turn moved it by up to 6 rad; its smoothness term then spun the whole body
@@ -203,13 +210,16 @@ def ik_to_targets(body: MHRBody, dS: torch.Tensor, bones: tuple, Rt: torch.Tenso
         l_twist = ((x[:, tw_col] - x_ref[tw_col]) ** 2).sum(-1).mean()
         l_hinge = (torch.relu(hinge_min - x[:, hinge_col]) ** 2).sum(-1).mean()
         l_col = torch.zeros((), device=dev)
-        l_fing = l_lim = torch.zeros((), device=dev)
+        l_fing = l_lim = l_cpl = torch.zeros((), device=dev)
         if fingers is not None:
             df = Jw[:, fb] - Jw[:, fa]
             df = df / (df.norm(dim=-1, keepdim=True) + 1e-8)
             l_fing = (((df - dF) ** 2).sum(-1) * wf).mean()
             xh = x[:, hand_col]
             l_lim = ((torch.relu(lo_h - xh) + torch.relu(xh - hi_h)) ** 2).sum(-1).mean()
+            # Mixamo fists close at PIP / DIP with the knuckles ~40 deg, a loose claw on MHR (and outside the ROM
+            # library's curl manifold, where MCP follows PIP): hold MCP to a share of PIP.
+            l_cpl = (torch.relu(FINGER_COUPLE * (pip_b + x[:, pip_c]) - (mcp_b + x[:, mcp_c])) ** 2).sum(-1).mean()
         if radii is not None:   # min distance from 8 points on one segment to the other, per checked pair
             A_, B_ = Jw[:, sa_], Jw[:, sb_]                                      # [T, S, 3]
             P = A_[:, c1, None] + tt[:, None] * (B_[:, c1] - A_[:, c1])[:, :, None]   # [T, C, 8, 3]
@@ -218,7 +228,7 @@ def ik_to_targets(body: MHRBody, dS: torch.Tensor, bones: tuple, Rt: torch.Tenso
             dist = (P - (a2 + u[..., None] * ab)).norm(dim=-1).amin(-1)          # [T, C]
             l_col = (torch.relu(0.7 * rr - dist) ** 2).sum(-1).mean()
         loss = (l_dir + 0.5 * l_or + 30 * l_pel + w_smooth * l_s * fs + 1e-3 * l_reg + w_twist * l_twist
-                + 100 * l_hinge + 100 * l_col + l_fing + 100 * l_lim)
+                + 100 * l_hinge + 100 * l_col + l_fing + 100 * l_lim + W_COUPLE * l_cpl)
         opt.zero_grad(); loss.backward(); opt.step(); sched.step()
         if verbose and (it % 100 == 0 or it == iters - 1):
             ang = torch.rad2deg(torch.acos((d * dS).sum(-1).clamp(-1, 1)))
