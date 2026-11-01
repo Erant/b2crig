@@ -147,6 +147,10 @@ HAND_SHAPES = {
     "open_spread": dict(curl=-0.2, spread=0.3, thumb={"cmc.y": -0.6, "cmc.z": -0.4}),
     "point": dict(curl={"index": 0.0, "middle": 1.0, "ring": 1.0, "pinky": 1.0}, thumb={"cmc.z": 0.4, "mcp.z": 0.8, "ip.z": 0.6}),
     "claw": dict(curl=1.0, mcp=0.0, spread=0.2, thumb={"cmc.y": -0.3, "ip.z": 1.2}),
+    # What a retargeted Mixamo fist looks like: knuckles half closed, the two other joints full (the curl manifold's
+    # MCP follows PIP, so the pose containment never saw this combination)
+    "loose_fist": dict(curl=1.0, mcp=0.75, thumb={"cmc.z": 0.5, "cmc2.z": 0.6, "mcp.z": 0.9, "ip.z": 0.9}),
+    "half_fist": dict(curl=0.8, mcp=0.55, thumb={"cmc.z": 0.4, "cmc2.z": 0.4, "mcp.z": 0.6, "ip.z": 0.6}),
     "relaxed": dict(curl=0.35, thumb={"cmc.z": 0.2, "mcp.z": 0.3, "ip.z": 0.3}),
     "pinch": dict(curl={"index": 0.55, "middle": 0.2, "ring": 0.25, "pinky": 0.3}, thumb={"cmc.y": 0.5, "cmc.z": 0.6, "cmc2.z": 0.6, "mcp.z": 0.4, "ip.z": 0.3}),
     "thumbs_up": dict(curl=1.0, thumb={"cmc.y": -0.5, "cmc.z": -0.5}),
@@ -173,7 +177,8 @@ def random_hand(rng: np.random.Generator, side: str) -> dict:
         c = float(-0.25 + 1.25 * rng.beta(0.6, 0.6)); curl = {f: float(np.clip(c + rng.normal(0, 0.12), -0.25, 1.0)) for f in curl}
     thumb = {k.split("_thumb_")[1]: float(lo + (hi - lo) * rng.beta(0.8, 0.8))
              for k, (lo, hi) in FINGER_RANGES.items() if k.startswith(f"{side}_thumb_")}
-    return _hand(side, curl, float(rng.uniform(-0.08, 0.3)), thumb)   # closing the fingers soon overlaps them
+    mcp = float(rng.uniform(0.5, 1.45)) if rng.random() < 0.4 else 1.45   # a retargeted fist closes PIP / DIP first
+    return _hand(side, curl, float(rng.uniform(-0.08, 0.3)), thumb, mcp)   # closing the fingers soon overlaps them
 
 
 def named_poses() -> dict[str, dict]:
