@@ -19,7 +19,7 @@ from ..rig.mhr import MHRBody, quat_xyzw_to_mat
 from ..rig.skeleton import FINGER_ROT, HINGE_MIN, JOINT, ROT, TWISTS, body_index
 
 W_COUPLE = 20.0
-FINGER_COUPLE = 0.8   # a finger's MCP flexion is held to at least this share of its PIP flexion (a natural grip)
+FINGER_COUPLE = 0.9   # a finger's MCP flexion is held to at least this share of its PIP flexion (a natural grip)
 FINGER_CURL = 0.8   # rad: where ik_to_targets starts MHR's finger flexion slots
 
 
