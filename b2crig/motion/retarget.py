@@ -19,6 +19,7 @@ from ..rig.mhr import MHRBody, quat_xyzw_to_mat
 from ..rig.skeleton import FINGER_ROT, HINGE_MIN, JOINT, ROT, TWISTS, body_index
 
 W_COUPLE = 20.0
+W_CLOSE = 5.0
 FINGER_COUPLE = 0.9   # a finger's MCP flexion is held to at least this share of its PIP flexion (a natural grip)
 FINGER_CURL = 0.8   # rad: where ik_to_targets starts MHR's finger flexion slots
 
@@ -150,7 +151,7 @@ def ik_to_targets(body: MHRBody, dS: torch.Tensor, bones: tuple, Rt: torch.Tenso
     hinge_col = torch.as_tensor([int((free_idx == i).nonzero()) for i in hinge.tolist()], device=dev)
     hinge_min = torch.as_tensor(list(HINGE_MIN.values()), device=dev) - b0[0, hinge]
     if fingers is not None:
-        dF, (fa, fb, wf) = fingers
+        dF, (fa, fb, wf), *clo = fingers
         lo, hi = body.param_limits()
         hand_col = torch.as_tensor([int((free_idx == i).nonzero()) for i in hand_body.tolist()], device=dev)
         lo_h, hi_h = lo[hand_body + 6] - b0[0, hand_body], hi[hand_body + 6] - b0[0, hand_body]   # as offsets
@@ -210,7 +211,7 @@ def ik_to_targets(body: MHRBody, dS: torch.Tensor, bones: tuple, Rt: torch.Tenso
         l_twist = ((x[:, tw_col] - x_ref[tw_col]) ** 2).sum(-1).mean()
         l_hinge = (torch.relu(hinge_min - x[:, hinge_col]) ** 2).sum(-1).mean()
         l_col = torch.zeros((), device=dev)
-        l_fing = l_lim = l_cpl = torch.zeros((), device=dev)
+        l_fing = l_lim = l_cpl = l_close = torch.zeros((), device=dev)
         if fingers is not None:
             df = Jw[:, fb] - Jw[:, fa]
             df = df / (df.norm(dim=-1, keepdim=True) + 1e-8)
@@ -219,6 +220,11 @@ def ik_to_targets(body: MHRBody, dS: torch.Tensor, bones: tuple, Rt: torch.Tenso
             l_lim = ((torch.relu(lo_h - xh) + torch.relu(xh - hi_h)) ** 2).sum(-1).mean()
             # Mixamo fists close at PIP / DIP with the knuckles ~40 deg, a loose claw on MHR (and outside the ROM
             # library's curl manifold, where MCP follows PIP): hold MCP to a share of PIP.
+            if clo:   # tip-to-palm distance in hand lengths, as the source's
+                tgt = clo[0][0]; cw, cm, ct = clo[0][1].T
+                L = (Jw[:, cm] - Jw[:, cw]).norm(dim=-1)
+                pt = Jw[:, cw] + 0.55 * (Jw[:, cm] - Jw[:, cw])
+                l_close = ((((Jw[:, ct] - pt).norm(dim=-1) / L) - tgt) ** 2).mean()
             l_cpl = (torch.relu(FINGER_COUPLE * (pip_b + x[:, pip_c]) - (mcp_b + x[:, mcp_c])) ** 2).sum(-1).mean()
         if radii is not None:   # min distance from 8 points on one segment to the other, per checked pair
             A_, B_ = Jw[:, sa_], Jw[:, sb_]                                      # [T, S, 3]
@@ -228,7 +234,7 @@ def ik_to_targets(body: MHRBody, dS: torch.Tensor, bones: tuple, Rt: torch.Tenso
             dist = (P - (a2 + u[..., None] * ab)).norm(dim=-1).amin(-1)          # [T, C]
             l_col = (torch.relu(0.7 * rr - dist) ** 2).sum(-1).mean()
         loss = (l_dir + 0.5 * l_or + 30 * l_pel + w_smooth * l_s * fs + 1e-3 * l_reg + w_twist * l_twist
-                + 100 * l_hinge + 100 * l_col + l_fing + 100 * l_lim + W_COUPLE * l_cpl)
+                + 100 * l_hinge + 100 * l_col + l_fing + 100 * l_lim + W_COUPLE * l_cpl + W_CLOSE * l_close)
         opt.zero_grad(); loss.backward(); opt.step(); sched.step()
         if verbose and (it % 100 == 0 or it == iters - 1):
             ang = torch.rad2deg(torch.acos((d * dS).sum(-1).clamp(-1, 1)))

@@ -244,6 +244,19 @@ def build_targets(body: MHRBody, sk: SX.Skel, verbose: bool = True, fingers: boo
         dF = torch.as_tensor(dF / np.linalg.norm(dF, axis=-1, keepdims=True), dtype=torch.float32, device=dev)
         fing = (dF, (torch.as_tensor([p[1][0] for p in fp], device=dev), torch.as_tensor([p[1][1] for p in fp], device=dev),
                      torch.as_tensor([p[2] for p in fp], dtype=torch.float32, device=dev)))
+        # Fist closure: each fingertip's distance to the palm (a point 55% of the way from the wrist to the middle
+        # knuckle) in hand lengths (wrist to middle knuckle), as the source has it; direction targets alone leave MHR's
+        # fingers curled back at their knuckles with a gap to the palm.
+        pc, clo = [], []
+        for side in "rl":
+            sw, sm = Sj[:, SJ[f"{side}_wrist"]], Sj[:, SJ[f"{side}_middle_mcp"]]
+            L = np.linalg.norm(sm - sw, axis=-1)
+            pt = sw + 0.55 * (sm - sw)
+            for f in ("index", "middle", "ring", "pinky"):
+                clo.append(np.linalg.norm(Sj[:, SJ[f"{side}_{f}_tip"]] - pt, axis=-1) / L)
+            pc += [(JOINT[f"{side}_wrist"], FINGERS[f"{side}_middle"][0], FINGERS[f"{side}_{f}"][3]) for f in ("index", "middle", "ring", "pinky")]
+        fing += ((torch.as_tensor(np.stack(clo, 1), dtype=torch.float32, device=dev),
+                  torch.as_tensor(pc, dtype=torch.long, device=dev)),)
     return dict(dS=dS, bones=(ma, mb, wb), Rt=Rt, orient=(oj, wo), pel_t=pel_t, R0=Sr[:, SJ["pelvis"]] @ Yz,
                 path_joints=(JOINT["r_hip"], JOINT["l_hip"]), radii=rom.capsule_radii(Vz, Jc, body.skin), fingers=fing)
 
