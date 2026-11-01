@@ -10,6 +10,8 @@ it instead, so it does not pull the splat back to the capture alone, while the c
 views. `--distill` goes further: the fine-tune's targets are the delivered splat's own renders at those views'
 cameras (b2crig/rig/distill.py), so it keeps the splat's colours and only does what the containment loss asks. The flow is the one that gave b24be4's spH16, each stage the tool of the same name:
 
+0. hands: tools/refit_hands.py, the file's MHR fingers refit to the splat per hand, where that does no harm (the rest
+   of the flow rigs that file; `--no-hands` skips it);
 1. the subject from the file: mhr.npz (b2crig/subject.py), the delivered splat as a trainer PLY, the frozen
    expression-stable faces;
 2. build_layers: the default garment / hair / face offset layers from the splat's seg labels;
@@ -55,6 +57,7 @@ ap.add_argument("--views", type=Path, help="the delivered splat's last training 
                 "(cage_train --views)")
 ap.add_argument("--distill", action="store_true", help="the fine-tune's targets are the delivered splat's own renders at "
                 "the training views' cameras (cage_train --distill)")
+ap.add_argument("--no-hands", action="store_true", help="skip the hand refit (stage 0): rig the file's MHR hands as delivered")
 ap.add_argument("--levels-for", type=Path, help="only add LOD levels to this subject file rigged earlier (SUBJECT.glb "
                 "is its unrigged input)")
 a = ap.parse_args()
@@ -78,7 +81,6 @@ S, run = work / "subject", work / "run"
 shutil.rmtree(work, ignore_errors=True)
 (run / "ply").mkdir(parents=True); S.mkdir()
 (run / "colmap").symlink_to(cap)
-(run / "ply" / "scene.glb").symlink_to(a.subject_glb.resolve())
 (work / "subjects.json").write_text(json.dumps({S.name: str(run)}))
 report, t00 = {"stages": {}}, time.time()
 
@@ -95,6 +97,15 @@ def tool(*args):
     subprocess.run([sys.executable, str(ROOT / "tools" / args[0]), *map(str, args[1:])], check=True, cwd=ROOT)
 
 
+def hands():
+    """Stage 0: the subject file with its MHR fingers refit to the splat (tools/refit_hands.py, per hand and only where
+    it does no harm); everything after rigs that file."""
+    from refit_hands import refit_subject
+    out = work / "subject_hands.glb"
+    report["hands"] = refit_subject(a.subject_glb.resolve(), out, device=a.device)
+    a.subject_glb = out
+
+
 def prepare():
     subject.mhr_npz(a.subject_glb, S / "mhr.npz")
     subject.splat_ply(a.subject_glb, run / "ply" / "scene.ply", S / "mhr.npz")
@@ -103,6 +114,10 @@ def prepare():
     np.save(S / "stable_faces.npy", stable_faces(MHRBody(S / "mhr.npz", device=a.device)))   # frozen: every later tool reads it
 
 
+if not a.no_hands:
+    sys.path.insert(0, str(ROOT / "tools"))
+    stage("hands", hands)
+(run / "ply" / "scene.glb").symlink_to(a.subject_glb.resolve())
 stage("subject", prepare)
 stage("build_layers", lambda: tool("build_layers.py", S))
 stage("pose_library", lambda: tool("pose_library.py", S, "rom:1500", "--hands", "--device", a.device))
