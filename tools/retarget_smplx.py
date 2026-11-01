@@ -255,7 +255,13 @@ def build_targets(body: MHRBody, sk: SX.Skel, verbose: bool = True, fingers: boo
             for f in ("index", "middle", "ring", "pinky"):
                 clo.append(np.linalg.norm(Sj[:, SJ[f"{side}_{f}_tip"]] - pt, axis=-1) / L)
             pc += [(JOINT[f"{side}_wrist"], FINGERS[f"{side}_middle"][0], FINGERS[f"{side}_{f}"][3]) for f in ("index", "middle", "ring", "pinky")]
-        fing += ((torch.as_tensor(np.stack(clo, 1), dtype=torch.float32, device=dev),
+        clo = np.stack(clo, 1)
+        # Mixamo's fingers and palm are proportioned differently from MHR's: its fist's ~0.5 hand lengths is an open
+        # fist on MHR (the tips never reach the palm). When the source's fingers are curled in (mean ratio < 0.9)
+        # aim at up to half of it, near the palm's surface.
+        fist = np.clip((0.9 - np.stack([clo[:, :4].mean(1)] * 4 + [clo[:, 4:].mean(1)] * 4, 1)) / 0.4, 0, 1)
+        clo = clo * (1 - 0.5 * fist)
+        fing += ((torch.as_tensor(clo, dtype=torch.float32, device=dev),
                   torch.as_tensor(pc, dtype=torch.long, device=dev)),)
     return dict(dS=dS, bones=(ma, mb, wb), Rt=Rt, orient=(oj, wo), pel_t=pel_t, R0=Sr[:, SJ["pelvis"]] @ Yz,
                 path_joints=(JOINT["r_hip"], JOINT["l_hip"]), radii=rom.capsule_radii(Vz, Jc, body.skin), fingers=fing)
