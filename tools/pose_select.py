@@ -30,6 +30,9 @@ ap.add_argument("--k", type=int, default=16)
 ap.add_argument("--every", type=int, default=3)
 ap.add_argument("--tag", default="")
 ap.add_argument("--curve", default="4,8,16,32,64")
+ap.add_argument("--force", default="hand_loose_fist_forward,hand_half_fist_forward", help="comma-separated name parts: "
+                "per part, the best matching frame is picked first (a retargeted fist must be in the containment set; "
+                "the greedy pick leaves it out: 16 of 1584 poses); '' for none")
 ap.add_argument("--hand-share", type=float, default=0.15, help="share of the coverage weight on the hand triangles (0: by area)")
 a = ap.parse_args()
 S = a.subject
@@ -74,9 +77,15 @@ print(f"pool: {len(D)} frames from {len(a.clips)} clips, {D.shape[1]} body trian
       f"{np.exp(np.median(D.max(0))):.2f}x, frame means {np.exp(D.mean(1).min()):.3f}-{np.exp(D.mean(1).max()):.3f}x")
 cur = np.zeros(D.shape[1], np.float32); sel = []
 kmax = max([a.k] + [int(x) for x in a.curve.split(",") if x])
+forced = [[i for i, n in enumerate(names) if part in n] for part in a.force.split(",") if part]
+forced = [f for f in forced if f]
 for k in range(min(kmax, len(D))):
     gain = (area * np.maximum(D - cur, 0)).sum(1)
-    j = int(gain.argmax()); sel.append(j); cur = np.maximum(cur, D[j])
+    if forced:
+        c = forced.pop(0); j = c[int(gain[c].argmax())]
+    else:
+        gain[sel] = -1; j = int(gain.argmax())
+    sel.append(j); cur = np.maximum(cur, D[j])
     if str(k + 1) in a.curve.split(",") or k + 1 == a.k:
         print(f"  k={k + 1:3d}: coverage {(area * cur).sum() / full:.3f} (body {cov(cur, ~hand):.3f}, hands {cov(cur, hand):.3f})")
 sel = sel[:a.k]
