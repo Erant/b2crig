@@ -8,9 +8,14 @@ dependencies = [
   "scipy",
   "torch==2.14.0",
   "plyfile",
+  "opencv-python",
   "pytest",
   "b2cgltf",
 ]
+
+[project.optional-dependencies]
+# b2crig.face.detect, when it runs in this environment (else B2C_MEDIAPIPE_PYTHON)
+face = ["mediapipe", "pyrender", "trimesh"]
 
 [tool.uv.sources]
 b2cgltf = { path = "../b2cgltf", editable = true }
@@ -24,6 +29,9 @@ explicit = true
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools.package-data]
+"b2crig.face" = ["assets/*"]
 
 [tool.setuptools.packages.find]
 include = ["b2crig*"]

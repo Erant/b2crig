@@ -7,6 +7,7 @@ Where the line between the two repos runs: BOUNDARY.md at this repo's root.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,7 +15,18 @@ from typing import Sequence
 
 import numpy as np
 
-B2CTRAIN = Path(os.environ.get("B2CTRAIN", Path.home() / "Projects" / "b2ctrain" / "build" / "b2ctrain"))
+
+
+def _binary() -> Path:
+    """$B2CTRAIN, else the development build, else the b2ctrain on PATH (b2crunner's image)."""
+    if os.environ.get("B2CTRAIN"):
+        return Path(os.environ["B2CTRAIN"])
+    dev = Path.home() / "Projects" / "b2ctrain" / "build" / "b2ctrain"
+    on_path = None if dev.exists() else shutil.which("b2ctrain")
+    return Path(on_path) if on_path else dev
+
+
+B2CTRAIN = _binary()
 # Bound splats follow their cage triangle's size change only within 1/G..G: LBS stretches armpit / elbow triangles 2-4x
 # and unclamped splats bloom off the skin there (2026-09-26). Every cage render and cage training uses it.
 CAGE_MAX_GROWTH = float(os.environ.get("B2C_CAGE_MAX_GROWTH", "1.15"))

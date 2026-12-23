@@ -67,3 +67,20 @@ def test_contain_inputs(tmp_path):
     # the camera keeps the capture camera's offset from the (posed) body centre
     assert np.allclose(np.asarray(cams["cameras"][2]["position"]) - [0, 0.5, 0], [0, 0, -3], atol=1e-5)
     assert flags[0] == "--pose-contain-cameras" and (tmp_path / "out" / "contain_exclude.u8").stat().st_size == 2
+
+
+def test_binary_lookup(tmp_path, monkeypatch):
+    """$B2CTRAIN wins, then the development build, then PATH (b2crunner's image has only that)."""
+    dev, image = tmp_path / "Projects" / "b2ctrain" / "build" / "b2ctrain", tmp_path / "bin" / "b2ctrain"
+    for p in (dev, image):
+        p.parent.mkdir(parents=True)
+        p.write_text("#!/bin/sh\n")
+        p.chmod(0o755)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", str(image.parent))
+    monkeypatch.setenv("B2CTRAIN", "/x/b2ctrain")
+    assert str(B._binary()) == "/x/b2ctrain"
+    monkeypatch.delenv("B2CTRAIN")
+    assert B._binary() == dev
+    dev.unlink()
+    assert B._binary() == image

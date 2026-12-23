@@ -35,6 +35,7 @@ file writers and shared constants live in `b2crig/b2ctrain.py`.
 | fit-cage label groups | `b2ctrain.FIT_GROUPS` / `fit_groups_args()`; every fit-cage call passes them | `fit-cage --groups` (b2ctrain has no default) |
 | Pose sets for the containment and stretch losses | `tools/pose_select.py`, `motion/` | the cage's extra frames |
 | Filler/crease splats `cage_fill`, `cage_gate_a/_b` | `tools/armpit_fill.py` | `pose_bound` fade/fill |
+| Face rig: its cage layers (labels 24-31), seeds, and the refit / budget training sets | `face/`, `tools/face_rig.py` (docs/face-rig.md) | `--cage`, `lod-merge`, train |
 | Size clamp | `b2ctrain.CAGE_MAX_GROWTH` → `--cage-max-growth` | train, render |
 
 b2ctrain returns: the trained ply (`seg_label`, `open_*`, `b2c.*` header), the `.app` appearance MLP, fit-cage's
