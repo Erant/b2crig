@@ -25,7 +25,7 @@ cameras (b2crig/rig/distill.py), so it keeps the splat's colours and only does w
    lips that part, a mouth, lids and eyes. After the fine-tune, never before: see face/build.py. A subject it cannot
    rig (no face found) is tidied and goes on without, the report's `face.error` says why;
 6. export_gltf rig --splat: OUT.glb = the subject file with the cage, b2ctrain's binding of the retrained splat (with
-   tidy_splat's faces) and the preview skin (SPEC 5);
+   tidy_splat's faces), the preview skin and the face rig (SPEC 5): all that tools/animate_subject.py needs later;
 7. export_gltf clip: OUT's folder gets <clip>.clip.glb, a tour of the ROM library's named poses (motion/rom.tour),
    so a player has something to pose it with;
 8. levels (export/gltf.levels, SPEC 4.7): LOD levels of the rigged splat, 100k for <= 960 px and 50k for <= 480 px

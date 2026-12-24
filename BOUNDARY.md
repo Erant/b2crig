@@ -56,6 +56,11 @@ b2crunner runs b2crig itself behind its "Rig splat" output (b2crunner `steps/rig
 fine-tune, `export_gltf rig --splat` and a `rom_tour` clip. b2crunner only calls it and places the files; which stages
 run and with what settings is decided here.
 
+b2crunner's Animate tab runs a second entry point the same way, `tools/animate_subject.py SUBJECT.glb VIDEO_DIR
+OUT.clip.glb` (docs/video-motion.md): b2crunner measures the video with the pose models its image has
+(frames, focal, SAM-3D-Body per frame); everything from there to the clip file is decided here. The subject file is all it
+keeps of the subject: `export/gltf.rig` writes the face rig and the hair shell into it (SPEC 5.4, 5.5). b2canimate is not involved.
+
 ## Moved here from b2ctrain on 2026-09-29
 
 - **Pose containment's poses, cameras and interior mask:** `rig/contain.py`. It is a port of what the trainer did:

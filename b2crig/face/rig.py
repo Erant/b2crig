@@ -102,6 +102,14 @@ class FaceRig:
         root = Path(subject) / "face"
         return cls.load(FaceDir.open(root), body) if (root / "rig.npz").exists() else None
 
+    @classmethod
+    def of_layers(cls, own: list, body: MHRBody, base: list, **measures) -> "FaceRig":
+        """A rig opened from a subject file (b2crig/rigged.py): it poses and tracks. What only building a face takes
+        (web, eye_verts, blink_travel, parts) is not in the file."""
+        rig = cls(**measures, web=None, eye_verts=None, blink_travel=None, parts={}, body=body, base=base)
+        rig._own = own
+        return rig
+
     def attach(self, d: FaceDir, body: MHRBody) -> "FaceRig":
         self.body = body
         layers = {L["name"]: L for L in layered.load_layers(d.subject)}

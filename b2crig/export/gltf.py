@@ -2,7 +2,9 @@
 own posing, and hand them to the format package (b2cgltf.b2crig), which owns the layout and the rules.
 
     rig(subject_glb, work/<s>, out)               SPEC 5: cage, b2ctrain's binding, preview skin, scene 1
-    clip(rigged_glb, work/<s>, motion, name, out)  SPEC 6: one clip file (skeletal animation + residual + motion)
+    clip(rigged_glb, work/<s>, motion, name, out)  SPEC 6: one clip file (skeletal animation + residual + motion);
+                                                   work/<s> may be the file itself, opened (b2crig/rigged.py)
+    add_face(rigged_glb, work/<s>, out)            SPEC 5.4, 5.5: the face rig, for a file rigged before it was kept
     levels(rigged_glb, work/<s>, out)              SPEC 4.7 / 5.3: LOD levels of the rigged splat, bound to its cage
 
 Everything here is in the b2crunner frame, which is b2crig's world frame (SPEC 2).
@@ -20,6 +22,7 @@ from plyfile import PlyData, PlyElement
 import b2cgltf
 from b2cgltf import lod, read
 from b2cgltf.b2crig import clip as GC
+from b2cgltf.b2crig import face as GF
 from b2cgltf.b2crig import rig as GR
 
 from .. import b2ctrain as B
@@ -77,13 +80,55 @@ def cage_layers(doc: b2cgltf.Document, body, lay, face=None) -> tuple[list[GR.La
     return out, cl
 
 
-def _subject(S: Path) -> tuple:
-    """(MHR body, the subject's cage layers, its FaceRig or None) of a work directory."""
+def _subject(S) -> tuple:
+    """(MHR body, the subject's cage layers, its FaceRig or None) of a work directory or a rigged.Rigged."""
     from ..face.rig import FaceRig
+    from ..rigged import Rigged
+    if isinstance(S, Rigged):
+        return S.body, S.layers, S.face
     from ..rig import layered
     from ..rig.mhr import MHRBody
     body = MHRBody(S / "mhr.npz")
     return body, layered.load_layers(S), FaceRig.of_subject(S, body)
+
+
+def _write_sections(doc: b2cgltf.Document, w, S: Path, lay: list, face) -> list[str]:
+    """The face rig and the hair shell (SPEC 5.4, 5.5), whichever the subject has. -> their names"""
+    from .. import rigged
+    from ..face.workspace import FaceDir
+    done = []
+    if face is not None:
+        d = FaceDir.open(S / "face")
+        GF.write_face(doc, w, rigged.face_section(face, np.load(d.landmarks)["mesh"], d.blink))
+        done.append(GF.FACE)
+    hair = rigged.hair_section(face.base if face is not None else lay)
+    if hair is not None:
+        GF.write_hair(doc, w, hair)
+        done.append(GF.HAIR)
+    return done
+
+
+def _same_cage(doc: b2cgltf.Document, rigged_glb: Path, S: Path, layers: list[GR.Layer]) -> None:
+    """Raises unless `layers` (S's) are the file's cage."""
+    sv = np.concatenate([read_body(doc)] + [L.verts for L in layers[1:]])
+    fv = GR.cage(doc).verts
+    if sv.shape != fv.shape or np.abs(sv - fv).max() > 1e-3:
+        raise ValueError(f"{S}'s cage is not {rigged_glb}'s ({sv.shape} vs {fv.shape} vertices): rebuild the work dir "
+                         "from this subject")
+
+
+def add_face(rigged_glb: Path, S: Path, out: Path) -> dict:
+    """The face rig and the hair shell added to a file rigged before SPEC 1.2. Cage, rig hash and id stay: its clips
+    still fit."""
+    doc = b2cgltf.load(rigged_glb)
+    body, lay, face = _subject(S)
+    _same_cage(doc, rigged_glb, S, cage_layers(doc, body, lay, face)[0])
+    w = doc.writer("b2crig", tool=TOOL, commit=_commit())
+    done = _write_sections(doc, w, S, lay, face)
+    if not done:
+        raise ValueError(f"{S} has neither a rigged face nor a hair shell")
+    w.save(out)
+    return {"path": str(out), "added": done}
 
 
 LAYER_REACH = 0.15   # m: how far from its layer a splat can be and still bind to it (offset layers hug the body, max ~12 cm)
@@ -146,7 +191,8 @@ def rig(subject_glb: Path, S: Path, out: Path, *, splat_ply: Path | None = None,
     faces some of its splats follow instead of the nearest."""
     doc = b2cgltf.load(subject_glb)
     w = doc.writer("b2crig", tool=TOOL, commit=_commit())
-    layers, _ = cage_layers(doc, *_subject(S))
+    body, lay, face = _subject(S)
+    layers, _ = cage_layers(doc, body, lay, face)
     bverts = read_body(doc)
     if splat_ply is not None:
         vx = PlyData.read(str(splat_ply))["vertex"]
@@ -164,12 +210,13 @@ def rig(subject_glb: Path, S: Path, out: Path, *, splat_ply: Path | None = None,
         extra = {}
     bind = b2ctrain_binding(fields, layers, bverts, min_conf)
     if faces is not None:
-        splat, face, _ = binding.read_alt(faces)
-        bind = rebind(bind, fields, layers, bverts, splat, face)
+        moved, onto, _ = binding.read_alt(faces)
+        bind = rebind(bind, fields, layers, bverts, moved, onto)
     rnd = {"maxGrowth": B.CAGE_MAX_GROWTH, "fadeStart": 0.0, "fadeEnd": 0.0, "fillStart": 0.0, "fillEnd": 0.0,
            "minConf": min_conf, **(render or {})}
     res = GR.enhance(doc, w, layers, bind, render=rnd, retrained_splat=fields if splat_ply is not None else None,
                      splat_extra=extra or None)
+    _write_sections(doc, w, S, lay, face)
     w.save(out)
     return {"path": str(out), "splats": len(bind.face), "unbound": int((bind.face < 0).sum()),
             "cage_vertices": sum(m["vertexCount"] for m in res.layers), "layers": [m["name"] for m in res.layers]}
@@ -218,11 +265,7 @@ def levels(rigged_glb: Path, S: Path, out: Path, *, teacher_ply: Path | None = N
     s_layers, _ = cage_layers(doc, body, base_layers, face_rig)
     if face_rig is not None:
         base_layers = face_rig.base
-    sv = np.concatenate([bverts] + [L.verts for L in s_layers[1:]])
-    fv = GR.cage(doc).verts
-    if sv.shape != fv.shape or np.abs(sv - fv).max() > 1e-3:
-        raise ValueError(f"{S}'s cage is not {rigged_glb}'s ({sv.shape} vs {fv.shape} vertices): rebuild the work dir "
-                         "from this subject")
+    _same_cage(doc, rigged_glb, S, s_layers)
     n_base = doc.json["accessors"][bat["POSITION"]]["count"]
     work = S / "lod"; work.mkdir(parents=True, exist_ok=True)
     if teacher_ply is None:
@@ -317,9 +360,10 @@ def local_trs(rots: np.ndarray, joints: np.ndarray, parents: np.ndarray) -> tupl
     return read.mat_to_quat(R).astype(np.float32), t.astype(np.float32)
 
 
-def clip(rigged_glb: Path, S: Path, motion_npz: Path, name: str, out: Path, *, residual: bool = True,
+def clip(rigged_glb: Path, S, motion_npz: Path, name: str, out: Path, *, residual: bool = True,
          subject_uri: str | None = None) -> dict:
-    """One clip file (SPEC 6) for a motion (motion/io.py npz), posed by b2crig (layered.pose_motion)."""
+    """One clip file (SPEC 6) for a motion (motion/io.py npz), posed by b2crig (layered.pose_motion). `S`: the
+    subject's work directory, or the file opened by rigged.load."""
     from ..motion import io as MI
     from ..rig import layered
     doc = b2cgltf.load(rigged_glb)

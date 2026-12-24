@@ -1,10 +1,12 @@
-"""MediaPipe's side of the face rig. Needs only numpy, OpenCV and mediapipe (and pyrender for `register`).
+"""MediaPipe's side of the face rig. Needs only numpy, OpenCV and mediapipe (pyrender for `register`, SciPy for `follow`).
 
 b2crig's own environment need not have mediapipe, so the rest of the package calls this module in an interpreter that
 does (`run`): $B2C_MEDIAPIPE_PYTHON, this interpreter, or ~/Projects/b2crunner/.venv.
 
     python -m b2crig.face.detect register DIR            DIR/{cameras.json,mesh.npz,*.png} -> DIR/detections.npz
     python -m b2crig.face.detect video SRC OUT.npz       SRC = a video file or a folder of PNG frames; --fps for frames
+    python -m b2crig.face.detect follow FRAMES FIT.npz OUT.npz --focal PX --fps FPS
+                                                         a full-body video: a small face, found with the body fits' help
 """
 from __future__ import annotations
 
@@ -139,11 +141,95 @@ def video(src: Path, out: Path, fps: float) -> None:
              wh=wh, fps=fps)
 
 
+# --- a face in a full-body video ---
+FACE_SIZE = 0.19                    # metres, forehead to chin as landmarked
+CROP = 640                          # pixels: what the detector is shown of the frame around the face
+HEAD_JOINT = 113
+NEAR, PLAUSIBLE = 0.38, (0.5, 1.6)  # of the expected face size: distance from where the body has the face, and its size
+
+
+def _crop(find: Landmarker, image: np.ndarray, centre: np.ndarray, side: float):
+    import cv2
+    x0, y0 = centre - side / 2
+    s = CROP / side
+    r = find(cv2.warpAffine(image, np.array([[s, 0, -x0 * s], [0, s, -y0 * s]]), (CROP, CROP), flags=cv2.INTER_CUBIC,
+                            borderMode=cv2.BORDER_REPLICATE))
+    return r and (r[0] / s + [x0, y0], r[1])
+
+
+def follow(frames: Path, fit: Path, out: Path, focal: float, fps: float) -> None:
+    """The detector misses most faces a few hundred pixels high in a whole frame, and takes other things for one. So it
+    searches a crop that follows the face forwards and backwards through the clip; then the body fits say where the
+    face must be, which rejects the false ones and points at where to look again."""
+    import cv2
+    from scipy.optimize import least_squares
+    files = sorted(Path(frames).glob("*.png"))
+    f = np.load(fit)
+    joints, rots = f["joints"][:, HEAD_JOINT].astype(float), f["global_rots"][:, HEAD_JOINT].astype(float)
+    if len(files) != len(joints):
+        raise SystemExit(f"{len(files)} frames but {len(joints)} body fits")
+    image = lambda i: cv2.imread(str(files[i]))[:, :, 2::-1].copy()
+    h, w = image(0).shape[:2]
+    find, best = Landmarker(), [None] * len(files)
+    expected = FACE_SIZE * focal / joints[:, 2]
+    size = lambda L: np.linalg.norm(L[10] - L[152])
+    fits = lambda L, i: PLAUSIBLE[0] < size(L) / expected[i] < PLAUSIBLE[1]
+    middle = lambda L: L[:468].mean(0)
+    whole = [None] * len(files)
+    for backwards in (False, True):
+        last = None
+        for i in range(len(files))[::-1 if backwards else 1]:
+            if backwards and best[i] is not None:
+                last = middle(best[i][0]), size(best[i][0])
+                continue
+            im = image(i)
+            if not backwards:
+                whole[i] = find(im)
+            around = [(middle(whole[i][0]), size(whole[i][0]))] if whole[i] and fits(whole[i][0], i) else []
+            for (c, s), k in ((a, k) for a in around + ([last] if last else []) for k in (2.4, 3.4)):
+                r = _crop(find, im, c, k * s)
+                if r and fits(r[0], i) and 0.6 < size(r[0]) / s < 1.6:
+                    best[i], last = r, (middle(r[0]), size(r[0]))
+                    break
+    ok = np.array([b is not None for b in best])
+    if ok.sum() < 3:
+        find.net.close()   # left to the interpreter's exit it buries the message under its own traceback
+        raise SystemExit(f"no face found in {len(files)} frames")
+    # the middle of the face is a fixed point of the head: where, by the frames that agree
+    centres = np.array([middle(b[0]) if b else np.zeros(2) for b in best])
+    def project(o):
+        X = joints + rots @ o
+        return X[:, :2] / X[:, 2:] * focal + [w / 2, h / 2]
+    o = least_squares(lambda o: ((project(o) - centres) / expected[:, None])[ok].ravel(), np.zeros(3), loss="soft_l1", f_scale=0.05).x
+    at = project(o)
+    ok &= np.linalg.norm(at - centres, axis=1) / expected < NEAR
+    for i in np.flatnonzero(~ok):
+        im = image(i)
+        for k in (1.8, 2.4, 3.2):
+            r = _crop(find, im, at[i], k * expected[i])
+            if r and fits(r[0], i) and np.linalg.norm(middle(r[0]) - at[i]) / expected[i] < 0.8 * NEAR:
+                best[i], ok[i] = r, True
+                break
+    names = list(next(b for b in best if b)[1])
+    np.savez(out, landmarks=np.array([b[0] if k else np.zeros((N_LANDMARKS, 2)) for b, k in zip(best, ok)], np.float32),
+             blendshapes=np.array([[b[1][n] for n in names] if k else [0.0] * len(names) for b, k in zip(best, ok)], np.float32),
+             names=names, ok=ok, wh=(w, h), fps=fps)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("register"); p.add_argument("dir", type=Path)
     p = sub.add_parser("video"); p.add_argument("src", type=Path); p.add_argument("out", type=Path)
     p.add_argument("--fps", type=float, default=16.0)
+    p = sub.add_parser("follow")
+    for name in ("frames", "fit", "out"):
+        p.add_argument(name, type=Path)
+    p.add_argument("--focal", type=float, required=True); p.add_argument("--fps", type=float, required=True)
     a = ap.parse_args()
-    register(a.dir) if a.cmd == "register" else video(a.src, a.out, a.fps)
+    if a.cmd == "register":
+        register(a.dir)
+    elif a.cmd == "video":
+        video(a.src, a.out, a.fps)
+    else:
+        follow(a.frames, a.fit, a.out, a.focal, a.fps)

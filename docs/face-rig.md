@@ -14,6 +14,9 @@ is listed in `b2crig/face/workspace.py`. From Python: `FaceDir.open`, `FaceRig.l
 `rig.pose(posed, gaze, hair_fps)` give the cage for any MHR pose, body included. Render it with
 `workspace.render(..., binding=d.binding)`: without `binding.alt` the armpits tear when the arms go up.
 
+A subject rigged with `tools/rig_subject.py --face` carries its face rig in its subject file (b2cgltf SPEC 5.4):
+`b2crig.rigged.load(SUBJECT.glb, work).face` is the same rig, without a face directory.
+
 MediaPipe runs in another interpreter when b2crig's own has none:
 
 | Variable | Default |
@@ -107,7 +110,7 @@ Driven by another person (two generated clips, A and B): lip opening r 0.92-0.96
 - The teeth, gums and tongue are generic. The tongue does not move.
 - One garment for sleeve and flank leaves the armpit to distance alone, and faint streaks can remain. What no view saw is
   a plausible colour, not detail. Smiles come out smaller than the actor's.
-- Not connected yet: `tools/retarget_video.py` (body motion) holds the expression constant.
+- Body and face from one video: docs/video-motion.md. `tools/retarget_video.py` (body only) holds the expression constant.
 
 `b2crig/face/assets/ict_mouth.npz` holds the neutral and jawOpen meshes of ICT-FaceKit (MIT,
 `assets/ICT-FaceKit_LICENSE`).

@@ -4,13 +4,15 @@
         [--faces PLY's .alt] [--out OUT]
     .venv/bin/python tools/export_gltf.py clip work/<s> MOTION.npz[:NAME] ... [--subject RIGGED.glb] [--no-residual]
         [--check-cage NAME=CAGE ...]
+    .venv/bin/python tools/export_gltf.py face work/<s> --subject RIGGED.glb [--out OUT]
     .venv/bin/python tools/export_gltf.py validate FILE ...
 
 rig: enhances b2crunner's unrigged subject file (default: the run's ply/scene.glb, the run from work/subjects.json;
 written by b2crunner) with b2crig's rig into work/<s>/gltf/scene.glb (or --out), so it can be re-run. --splat rigs a
 splat b2crig retrained (it supersedes the delivered one); --faces the cage faces tools/tidy_splat.py chose for it.
 clip: writes work/<s>/gltf/<name>.clip.glb per motion. --check-cage compares b2crig's posed cage with an existing
-clip cage file. validate: the Khronos validator check of SPEC 8 (B2C_GLTF_VALIDATOR).
+clip cage file. face: adds the face rig and the hair shell (SPEC 5.4, 5.5) to a file whose face was rigged before the
+file kept them, so it can be animated anew; in place without --out. validate: the Khronos validator check of SPEC 8 (B2C_GLTF_VALIDATOR).
 """
 import argparse
 import json
@@ -34,6 +36,8 @@ r.add_argument("--splat", type=Path); r.add_argument("--faces", type=Path); r.ad
 c = sub.add_parser("clip"); c.add_argument("subject_dir", type=Path); c.add_argument("motions", nargs="+")
 c.add_argument("--subject", type=Path); c.add_argument("--no-residual", action="store_true")
 c.add_argument("--check-cage", nargs="*", default=[])
+f = sub.add_parser("face"); f.add_argument("subject_dir", type=Path); f.add_argument("--subject", type=Path, required=True)
+f.add_argument("--out", type=Path)
 v = sub.add_parser("validate"); v.add_argument("files", nargs="+", type=Path)
 a = ap.parse_args()
 
@@ -59,6 +63,8 @@ elif a.cmd == "clip":
             d = np.linalg.norm(posed - ref, axis=-1) * 1e3
             rep["vs_cage_mm_max"] = float(d.max())
         print(json.dumps(rep, indent=1))
+elif a.cmd == "face":
+    print(json.dumps(gltf.add_face(a.subject, a.subject_dir, a.out or a.subject), indent=1))
 else:
     for f in a.files:
         rep = validate(f)
