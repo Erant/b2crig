@@ -39,6 +39,26 @@ MediaPipe runs in another interpreter when b2crig's own has none:
 Merging without step 7's training is 15 dB worse in the mouth. Below 200 px of face height the budgeted face is closer to
 a downsampled large render than the dense one, whose small splats alias.
 
+## In a rigged subject
+
+`tools/rig_subject.py --face` (b2crunner's Rig face setting) runs it on the splat the pose containment fine-tune made and
+puts the result in the subject file: the face's layers join the cage, skinned with the head, and a clip's residual
+carries jaw, lips, lids and gaze. The clip opens with the face at work. When no face can be rigged, the body's rig goes
+out alone.
+
+The order matters. crew-brazil, 32 poses no training saw:
+
+| | Leak outside the posed silhouette, px per view | Mouth, unseen expressions, 200 px, dB | Body at rest, dB |
+|---|---|---|---|
+| Face only | 46.5 | 39.9 | 37.8 |
+| Fine-tune, then face (used) | 1.3 | 40.3 | 36.1 |
+| Both in one training | 2.0 | 37.2 | 28.0 |
+| Face, then fine-tune | 1.2 | 35.4, a hole for teeth | 36.1 |
+
+The fine-tune never sees an open mouth and wears it down. The LOD levels are fine-tuned after the face exists, so each
+gets a short training of its head on expression views at the end (`budget.restore_head`): 38-40 dB against the full
+splat, talking, smiling and blinking.
+
 ## Poses the capture never showed
 
 A driven body uncovers what the capture's pose hid. `finish` uses these modules on the face rig's splat;
@@ -87,8 +107,7 @@ Driven by another person (two generated clips, A and B): lip opening r 0.92-0.96
 - The teeth, gums and tongue are generic. The tongue does not move.
 - One garment for sleeve and flank leaves the armpit to distance alone, and faint streaks can remain. What no view saw is
   a plausible colour, not detail. Smiles come out smaller than the actor's.
-- Not connected yet: `tools/retarget_video.py` (body motion; it holds the expression constant) and the glTF export.
-  b2crunner does not call the face rig.
+- Not connected yet: `tools/retarget_video.py` (body motion) holds the expression constant.
 
 `b2crig/face/assets/ict_mouth.npz` holds the neutral and jawOpen meshes of ICT-FaceKit (MIT,
 `assets/ICT-FaceKit_LICENSE`).

@@ -44,12 +44,15 @@ def write_ply(path: Path, fields: dict) -> None:
             comments=["Exported from Brush", "Vertical axis: y"]).write(str(path))
 
 
-def cage_layers(doc: b2cgltf.Document, body, lay) -> tuple[list[GR.Layer], list]:
+def cage_layers(doc: b2cgltf.Document, body, lay, face=None) -> tuple[list[GR.Layer], list]:
     """b2crig's cage (layered.cage_layers) as b2cgltf layers. Layer 0 is the subject's body (its faces: the
     expression-stable ones); the others take the file body's weights at the body vertex they copy, as
-    layered.pose_layers skins them."""
+    layered.pose_layers skins them. `face` (face.rig.FaceRig): its layers take the place of the subject's face layer;
+    they are skinned with the head, and a clip's residual carries what jaw, lips, lids and gaze add."""
     from ..rig import layered
-    cl = layered.cage_layers(body, lay)
+    if face is not None:
+        lay = face.base
+    cl = layered.cage_layers(body, lay) if face is None else face.layers()
     bprim = GR.body_primitive(doc)
     bidx, bw = read.joints_weights(doc, bprim)
     nb = doc.json["accessors"][bprim["attributes"]["POSITION"]]["count"]
@@ -66,7 +69,21 @@ def cage_layers(doc: b2cgltf.Document, body, lay) -> tuple[list[GR.Layer], list]
             ji, jw = bidx[L["bi"]], bw[L["bi"]]
         out.append(GR.Layer(L["name"], list(CL.classes), np.asarray(CL.faces), np.asarray(L["V"]), ji, jw,
                             np.asarray(L["bi"]) if "bi" in L and "rigid_joint" not in L and "skin_w" not in L else None))
+    for L, CL in zip(face.own if face is not None else (), cl[1 + len(lay):]):
+        n = len(L.verts)
+        ji, jw = (bidx[L.source], bw[L.source]) if L.kind == "skin" else (np.full((n, 1), face.head_joint), np.ones((n, 1)))
+        out.append(GR.Layer(L.name, list(CL.classes), np.asarray(CL.faces), np.asarray(CL.verts), ji, jw,
+                            np.asarray(L.source) if L.kind == "skin" else None))
     return out, cl
+
+
+def _subject(S: Path) -> tuple:
+    """(MHR body, the subject's cage layers, its FaceRig or None) of a work directory."""
+    from ..face.rig import FaceRig
+    from ..rig import layered
+    from ..rig.mhr import MHRBody
+    body = MHRBody(S / "mhr.npz")
+    return body, layered.load_layers(S), FaceRig.of_subject(S, body)
 
 
 LAYER_REACH = 0.15   # m: how far from its layer a splat can be and still bind to it (offset layers hug the body, max ~12 cm)
@@ -127,12 +144,9 @@ def rig(subject_glb: Path, S: Path, out: Path, *, splat_ply: Path | None = None,
     """Enhance a subject file with b2crig's rig (SPEC 5). `splat_ply`: a splat b2crig retrained (then it supersedes
     b2crunner's); default = rig the delivered splat. `faces`: that splat's binding.alt (tools/tidy_splat.py), the cage
     faces some of its splats follow instead of the nearest."""
-    from ..rig import layered
-    from ..rig.mhr import MHRBody
     doc = b2cgltf.load(subject_glb)
     w = doc.writer("b2crig", tool=TOOL, commit=_commit())
-    body = MHRBody(S / "mhr.npz"); lay = layered.load_layers(S)
-    layers, _ = cage_layers(doc, body, lay)
+    layers, _ = cage_layers(doc, *_subject(S))
     bverts = read_body(doc)
     if splat_ply is not None:
         vx = PlyData.read(str(splat_ply))["vertex"]
@@ -199,10 +213,11 @@ def levels(rigged_glb: Path, S: Path, out: Path, *, teacher_ply: Path | None = N
     min_conf = float(rig["render"].get("minConf", 0.5))
     layers, bverts = file_cage_layers(doc)
     # S's cage is what cage_train contains against: it must be the file's
-    from ..rig import armpit, layered
-    from ..rig.mhr import MHRBody
-    body, base_layers = MHRBody(S / "mhr.npz"), layered.load_layers(S)
-    s_layers, _ = cage_layers(doc, body, base_layers)
+    from ..rig import armpit
+    body, base_layers, face_rig = _subject(S)
+    s_layers, _ = cage_layers(doc, body, base_layers, face_rig)
+    if face_rig is not None:
+        base_layers = face_rig.base
     sv = np.concatenate([bverts] + [L.verts for L in s_layers[1:]])
     fv = GR.cage(doc).verts
     if sv.shape != fv.shape or np.abs(sv - fv).max() > 1e-3:
@@ -233,9 +248,13 @@ def levels(rigged_glb: Path, S: Path, out: Path, *, teacher_ply: Path | None = N
         subprocess.run([sys.executable, str(Path(__file__).resolve().parents[2] / "tools" / "cage_train.py"), str(S),
                         "--init", str(merged), "--teacher", str(Path(teacher_ply).resolve()), "--distill",
                         "--distill-alpha", "render", "--contain", contain, "--contain-hands", str(contain_hands),
-                        "--tag", tag, *(["--views", str(Path(views).resolve())] if views else [])], check=True)
+                        "--tag", tag, *(["--keep-labels"] if face_rig is not None else []), *(["--views", str(Path(views).resolve())] if views else [])], check=True)
         lv = PlyData.read(str(S / "train" / tag / "scene.ply"))["vertex"]
         fields = {k: np.asarray(lv[k], np.float32) for k in lv.data.dtype.names if not k.startswith(("ev_", "open_", "cage_"))}
+        if face_rig is not None:
+            from ..face import budget, splats
+            from ..face.workspace import FaceDir
+            fields = budget.restore_head(fields, splats.load(merged), face_rig, FaceDir.open(S / "face"))
         bind = b2ctrain_binding(fields, layers, bverts, min_conf)
         if sides:
             face = armpit.sides(fields, body, _trainer_layers(layers, bverts), base_layers).face
@@ -303,10 +322,9 @@ def clip(rigged_glb: Path, S: Path, motion_npz: Path, name: str, out: Path, *, r
     """One clip file (SPEC 6) for a motion (motion/io.py npz), posed by b2crig (layered.pose_motion)."""
     from ..motion import io as MI
     from ..rig import layered
-    from ..rig.mhr import MHRBody
     doc = b2cgltf.load(rigged_glb)
     sk = read.skeleton(doc)
-    body = MHRBody(S / "mhr.npz"); lay = layered.load_layers(S)
+    body, lay, face = _subject(S)
     m = MI.load(motion_npz)
     T = len(m)
     rots, joints = [], []
@@ -314,14 +332,16 @@ def clip(rigged_glb: Path, S: Path, motion_npz: Path, name: str, out: Path, *, r
         P = MI.pose(body, m, i, min(i + 16, T))
         rots.append(P.rots.cpu().numpy()); joints.append(P.joints.cpu().numpy())
     q, t = local_trs(np.concatenate(rots).astype(np.float64), np.concatenate(joints).astype(np.float64), sk.parents)
-    posed = layered.pose_motion(body, m, lay).astype(np.float64)
+    posed = layered.pose_motion(body, m, lay) if face is None else \
+        face.pose(MI.pose(body, m, 0, T), gaze=m.gaze, hair_fps=m.fps)
+    posed = posed.astype(np.float64)
     cg = GR.cage(doc)
     if posed.shape[1] != len(cg.verts):
         raise ValueError(f"b2crig posed {posed.shape[1]} cage vertices, the file's cage has {len(cg.verts)}")
     plain = GC.lbs(doc, q.astype(np.float64), t.astype(np.float64), cg)
     res = posed - plain
     motion = {"body_params": m.body_params, "expr": m.expr}
-    for k in ("global_trans", "root_R", "root_t", "root_c"):
+    for k in ("global_trans", "root_R", "root_t", "root_c", "gaze"):
         if getattr(m, k) is not None:
             motion[k] = getattr(m, k)
     rep = GC.write(out, doc, name, m.fps, q, t, residual=res if residual else None, motion=motion,

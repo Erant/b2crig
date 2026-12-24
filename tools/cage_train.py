@@ -52,6 +52,8 @@ ap.add_argument("--teacher", type=Path, help="--distill renders its targets from
 ap.add_argument("--distill-alpha", default="image", choices=("image", "render"), help="--distill's alpha target: the view "
                 "image's own matte (b2crunner 8180cc: posed leak 0.5 against 0.7 with the render's, hands 551 against 614), "
                 "or the render's")
+ap.add_argument("--keep-labels", action="store_true", help="leave the views' label maps out: the splat keeps its own labels "
+                "(a rigged face's, which Sapiens2 has no classes for)")
 ap.add_argument("--frames", default="wan", help="train clips' frame folder, e.g. wan_1080 (b2crunner's tools/upscale_clip); clips "
                 "without it use their own frames")
 ap.add_argument("--anchor-size", type=int, default=512, help="face anchor crop size, px")
@@ -115,6 +117,8 @@ for ln in (views / "images.txt").read_text().splitlines():
         for sub in SIDECARS:
             if (src_dir[sub] / f[9]).exists():
                 (ds / sub / nm).symlink_to((src_dir[sub] / f[9]).resolve())
+if a.keep_labels:
+    shutil.rmtree(ds / "labels")
 if not any((ds / "weights").iterdir()):
     (ds / "weights").rmdir()
 if a.face_anchors:

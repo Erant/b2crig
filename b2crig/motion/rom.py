@@ -277,6 +277,25 @@ def collides(joints: np.ndarray, radii: dict, overlap: float = 0.8) -> str | Non
     return None
 
 
+def repose(subject, name: str, out: str, body, face) -> str:
+    """The poses of the clip <subject>/clips/<name> (a selection from a pose library) on the rigged face's cage, as the
+    clip `out`."""
+    import json
+    from pathlib import Path
+    import torch
+    from .. import b2ctrain as B
+    from ..rig.mhr import Posed
+    clips = Path(subject) / "clips"
+    names = json.loads((clips / name / "poses.json").read_text())["frames"]
+    poses = {lib: json.loads((clips / lib / "poses.json").read_text()) for lib in {n.split("__")[0] for n in names}}
+    P = [body.forward(body.model_params(to_body(poses[lib][n], body.body0), hands=lib.endswith("_hands")))
+         for lib, n in (x.split("__", 1) for x in names)]
+    posed = face.pose(Posed(*(torch.cat([getattr(p, k) for p in P]) for k in ("verts", "joints", "rots"))))
+    (clips / out).mkdir(parents=True, exist_ok=True)
+    B.write_cage(clips / out / "cage.b2ccage", face.layers(), posed, names)
+    return out
+
+
 # A short showcase through named poses (tools/rig_subject.py's clip): upper-body and trunk poses first, since they read
 # without a root motion; the legs pivot about a fixed pelvis.
 TOUR = ("arms_overhead", "t_pose", "hands_on_hips", "arms_crossed", "flex_biceps", "hands_behind_head", "side_bend",
@@ -297,3 +316,32 @@ def tour(body0, expr, names=TOUR, fps: float = 30.0, move: float = 0.8, hold: fl
         frames += [a + (b - a) * s, b.expand(nh, -1)]
     bp = torch.cat(frames).cpu().numpy().astype(np.float32)
     return {"body_params": bp, "expr": np.repeat(expr.cpu().numpy().astype(np.float32), len(bp), 0), "fps": fps}
+
+
+def add_face(motion: dict, blink: float, seconds: float = 6.0) -> dict:
+    """`motion` (tour) preceded by `seconds` in its first pose with the face at work, and blinking throughout: for a
+    subject with a face rig. `blink`: the amplitude that shuts this subject's eyes (face.json)."""
+    from ..face import anatomy as A
+    from scipy.ndimage import gaussian_filter1d
+    fps, n = float(motion["fps"]), round(seconds * float(motion["fps"]))
+    out = {k: np.concatenate([np.repeat(motion[k][:1], n, 0), motion[k]]) for k in ("body_params", "expr")} | {"fps": fps}
+    T = len(out["expr"])
+    e, gaze = np.zeros((T, A.N_EXPR)), np.zeros((T, 2))
+    at = lambda a, b: slice(round(a * fps), round(b * fps))
+    speech = [(0.5, {A.JAW: 0.5}), (0.75, dict.fromkeys(A.GRIN, 0.5)), (0.95, {A.JAW: 0.3, **dict.fromkeys(A.PUCKER, 0.6)}),
+              (1.25, {}), (1.4, {A.JAW: 0.6}), (1.65, {A.JAW: 0.15, **dict.fromkeys(A.SMILE, 0.4)}), (1.9, {A.JAW: 0.4}), (2.1, {})]
+    for (t0, shape), (t1, _) in zip(speech, speech[1:]):
+        for k, a in shape.items():
+            e[at(t0, t1), k] = a
+    for k in A.SMILE:
+        e[at(2.4, 3.9), k] = 0.75
+    e[at(2.6, 3.7), A.JAW] = 0.12
+    gaze[at(4.1, 4.7)], gaze[at(4.7, 5.3)] = [15, 0], [-15, 0]
+    e, gaze = gaussian_filter1d(e, 0.055 * fps, axis=0), gaussian_filter1d(gaze, 0.04 * fps, axis=0)
+    for t in np.arange(0.3, T / fps - 0.4, 2.7):   # shuts in 0.1 s, opens in 0.2 s
+        f = np.arange(T) / fps - t
+        shut = np.clip(np.minimum(f / 0.1, (0.33 - f) / 0.2), 0, 1) * blink
+        for k in A.BLINK:
+            e[:, k] = np.maximum(e[:, k], shut)
+    out["expr"], out["gaze"] = (out["expr"] + e).astype(np.float32), gaze.astype(np.float32)
+    return out

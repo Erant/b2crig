@@ -19,8 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from b2crig import subject  # noqa: E402
-from b2crig.face import blink, budget, evaluate, finish, mouth, refit, register, seeds, splats, surgery  # noqa: E402
-from b2crig.face.rig import FaceRig  # noqa: E402
+from b2crig.face import build, evaluate  # noqa: E402
 from b2crig.face.workspace import FaceDir  # noqa: E402
 
 
@@ -57,39 +56,14 @@ def main() -> None:
         ap.error("--extra is a share of the splat count, 0..1")
     a.out.mkdir(parents=True, exist_ok=True)
 
-    seconds, t0 = {}, time.time()
-
-    def stage(name, fn, *args, **kw):
-        t = time.time()
-        print(f"face_rig: {name}", flush=True)
-        out = fn(*args, **kw)
-        seconds[name] = round(time.time() - t, 1)
-        return out
-
-    d = FaceDir.create(a.out, *stage("inputs", inputs, a.subject.resolve(), a.out))
-    body = d.body()
-    landmarks = stage("register", register.register, d, body)
-    rig = stage("rig", FaceRig.build, d, body)
-    f = stage("surgery", surgery.separate, splats.load(d.splat), rig)
-    f, palette = stage("seeds", seeds.seed, f, rig, d)
-    rig.save(d.rig)
-    f = stage("mouth", mouth.add_mouth, f, rig, palette)
-    f = stage("clear", refit.clear_openings, f, rig)
-    anchored = f["anchored"] > 0
-    dense = stage("refit", refit.refit, f, rig, d)
-    splats.write_ply(d.dense, dense)
-    d.save_meta(blink=stage("blink", blink.closing_amplitude, dense, rig, d))
-    face = stage("budget", budget.distill, dense, anchored, rig, d, extra=a.extra)
-    splats.write_ply(d.work / "face_unfinished.ply", face)
-    face = stage("finish", finish.finish, face, rig, d)
-    splats.write_ply(d.face, face)
-    stage("sheet", evaluate.sheet, rig, d, d.face, d.root / "sheet.png")
-    report = {"splats": splats.count(face), "delivered_splats": splats.count(splats.load(d.splat)), "landmarks": landmarks}
+    t0 = time.time()
+    d = FaceDir.create(a.out, *inputs(a.subject, a.out))
+    rig, report = build.build(d, a.extra)
     if a.check:
-        report["rest_pose_db"] = stage("check rest pose", evaluate.rest_pose, rig, d, d.face)
-        report["expressions_db"] = stage("check expressions", evaluate.expressions, rig, d, d.face)
-        report["readback"] = stage("check readback", evaluate.readback, rig, d, d.face)
-    d.save_meta(**report, seconds={**seconds, "total": round(time.time() - t0, 1)})
+        report["rest_pose_db"] = evaluate.rest_pose(rig, d, d.face)
+        report["expressions_db"] = evaluate.expressions(rig, d, d.face)
+        report["readback"] = evaluate.readback(rig, d, d.face)
+        d.save_meta(**report)
     print(json.dumps({"out": str(d.face), **report, "seconds": round(time.time() - t0, 1)}), flush=True)
 
 

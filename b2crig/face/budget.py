@@ -77,6 +77,40 @@ def distill(dense: dict, anchored: np.ndarray, rig: FaceRig, d: FaceDir, extra: 
     init = [_merge(w, "own", own, min(budget - n_seeds, S.count(own))), _merge(w, "seeds", seeds, n_seeds)]
     common = [k for k in init[0] if k in init[1]]
     init = S.concat([{k: p[k] for k in common} for p in init])
+    out = _train(w, init, iters)
+    out = S.concat([{k: f[k] for k in out if k in rest} for f in (out, rest)])
+    log(f"  head {S.count(init)} splats ({n_seeds} of them seeds), in all {S.count(out)} "
+        f"({100 * (S.count(out) / S.count(delivered) - 1):+.1f} % against the delivered splat)")
+    return out
+
+
+def restore_head(level: dict, merged: dict, rig: FaceRig, d: FaceDir, iters: int = 3000) -> dict:
+    """An LOD level with its face trained last, as the full splat's is: `level` comes from a fine-tune that never opens the
+    mouth, `merged` is what that started from. The head of `level`, with the face's own splats as merged, is trained on
+    views of the finished face (d.face); the body is carried over untouched."""
+    w = d.work / "levels"
+    if not (w / "dataset" / "images.txt").exists():
+        w.mkdir(parents=True, exist_ok=True)
+        face = S.load(d.face)
+        face = S.take(face, _head(face, rig))
+        for name in ("teacher", "neutral"):
+            S.write_ply(w / f"{name}.ply", face)
+        expressions, gaze = random_expressions(TRAIN_EXPRESSIONS, 0, d.blink, extremes=True)
+        posed = rig.pose(pose_expressions(rig.body, expressions), gaze=gaze)
+        frames = [f"t{i:02d}" for i in range(len(posed))]
+        B.write_cage(w / "train.b2ccage", rig.layers(), posed, frames)
+        _write_views(w, rig, posed, frames)
+    own = [k for k in level if k in merged]
+    of_face = lambda f: f["seg_label"] >= A.LIP_LOWER
+    head = _head(level, rig) & ~of_face(level)
+    init = S.concat([{k: f[k][m] for k in own} for f, m in ((level, head), (merged, of_face(merged)))])
+    rest = S.take(level, ~_head(level, rig) & ~of_face(level))
+    out = _train(w, init, iters)
+    return S.concat([{k: f[k] for k in own if k in out} for f in (out, rest)])
+
+
+def _train(w, init: dict, iters: int) -> dict:
+    """`init` on w/dataset, its views posed by w/train.b2ccage, at a fixed count."""
     S.write_ply(w / "dataset" / "init.ply", init)
     run_b2ctrain([w / "dataset", "--total-train-iters", iters, "--export-every", iters, "--export-path", w,
                   "--export-name", "out.ply", "--sh-degree", 3, "--cage", w / "train.b2ccage", "--cage-max-growth", f"{B.CAGE_MAX_GROWTH:g}",
@@ -85,9 +119,6 @@ def distill(dense: dict, anchored: np.ndarray, rig: FaceRig, d: FaceDir, extra: 
     out = S.load(w / "out.ply")
     if "seg_label" not in out:
         raise RuntimeError("b2ctrain exported no seg_label: it predates per-splat labels")
-    out = S.concat([{k: f[k] for k in out if k in rest} for f in (out, rest)])
-    log(f"  head {S.count(init)} splats ({n_seeds} of them seeds), in all {S.count(out)} "
-        f"({100 * (S.count(out) / S.count(delivered) - 1):+.1f} % against the delivered splat)")
     return out
 
 

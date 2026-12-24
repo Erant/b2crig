@@ -5,7 +5,8 @@ optional rigid root motion applied after the MHR forward: root_R [T, 3, 3], root
 root_c [3] (world): x' = root_R (x - root_c) + root_c + root_t. The IK walk (motion/walk.py) uses global_trans;
 retargeted video motions (tools/retarget_video.py) use root_R/root_t, which carry turning and leaning. Optional
 `hands` (bool): body_params' finger slots are animated (retargeted fingers); otherwise posing keeps the subject's
-canonical hands whatever those slots hold.
+canonical hands whatever those slots hold. Optional `gaze` [T, 2]: yaw, pitch in degrees, for a rigged face
+(face/rig.py).
 """
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ class Motion:
         self.global_trans = g("global_trans") if "global_trans" in files else None
         self.root_R = g("root_R") if "root_R" in files else None
         self.root_t = g("root_t") if "root_t" in files else None
+        self.gaze = g("gaze") if "gaze" in files else None
         self.root_c = np.asarray(d["root_c"]) if "root_c" in files else None
         self.hands = bool(d["hands"]) if "hands" in files else False
 
@@ -33,7 +35,7 @@ class Motion:
 
     def save_fields(self) -> dict:
         out = {"body_params": self.body_params, "expr": self.expr, "fps": self.fps}
-        for k in ("global_trans", "root_R", "root_t", "root_c"):
+        for k in ("global_trans", "root_R", "root_t", "root_c", "gaze"):
             if getattr(self, k) is not None:
                 out[k] = getattr(self, k)
         if self.hands:

@@ -96,6 +96,12 @@ class FaceRig:
                    parts={str(n): MouthPart(*(z[f"part_{n}_{k}"] for k in ("verts", "faces", "jaw"))) for n in z["part_names"]},
                    ).attach(d, body)
 
+    @classmethod
+    def of_subject(cls, subject: Path, body: MHRBody) -> "FaceRig | None":
+        """The rig in <subject>/face, if the subject's face was rigged (build.build)."""
+        root = Path(subject) / "face"
+        return cls.load(FaceDir.open(root), body) if (root / "rig.npz").exists() else None
+
     def attach(self, d: FaceDir, body: MHRBody) -> "FaceRig":
         self.body = body
         layers = {L["name"]: L for L in layered.load_layers(d.subject)}

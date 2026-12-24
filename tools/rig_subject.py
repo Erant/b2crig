@@ -1,7 +1,7 @@
 """Rig a b2crunner subject file in one go: the pipeline's entry point (b2crunner's `rig_subject` step).
 
     .venv/bin/python tools/rig_subject.py SUBJECT.glb CAPTURE_DIR OUT.glb [--work DIR] [--clip rom_tour|none]
-                                          [--views DIR] [--distill] [--no-tidy] [--levels-for RIGGED.glb]
+                                          [--views DIR] [--distill] [--face] [--no-tidy] [--levels-for RIGGED.glb]
 
 CAPTURE_DIR is the run's COLMAP dataset (images/, labels/, cameras.txt, images.txt), the views the delivered splat was
 trained on. When the delivered splat's last training saw other views too (b2crunner's face detailer: close-up clips
@@ -21,6 +21,9 @@ cameras (b2crig/rig/distill.py), so it keeps the splat's colours and only does w
    against the capture views (random background, no growth);
    then tidy_splat: loose splats dropped, colours no view settled redone by Sapiens2 tag, and each splat around the
    armpits put on its own side (rig/recolour.py, rig/armpit.py; `--no-tidy` skips it);
+   `--face`: the face rig (b2crig/face/build.py, docs/face-rig.md) in its place, which does the same and gives the splat
+   lips that part, a mouth, lids and eyes. After the fine-tune, never before: see face/build.py. A subject it cannot
+   rig (no face found) is tidied and goes on without, the report's `face.error` says why;
 6. export_gltf rig --splat: OUT.glb = the subject file with the cage, b2ctrain's binding of the retrained splat (with
    tidy_splat's faces) and the preview skin (SPEC 5);
 7. export_gltf clip: OUT's folder gets <clip>.clip.glb, a tour of the ROM library's named poses (motion/rom.tour),
@@ -43,6 +46,7 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,6 +64,7 @@ ap.add_argument("--views", type=Path, help="the delivered splat's last training 
 ap.add_argument("--distill", action="store_true", help="the fine-tune's targets are the delivered splat's own renders at "
                 "the training views' cameras (cage_train --distill)")
 ap.add_argument("--no-hands", action="store_true", help="skip the hand refit (stage 0): rig the file's MHR hands as delivered")
+ap.add_argument("--face", action="store_true", help="rig the face too: mouth, teeth, blinking, gaze (about 100 s more)")
 ap.add_argument("--no-tidy", action="store_true", help="skip tidy_splat: rig the fine-tuned splat as it is")
 ap.add_argument("--levels-for", type=Path, help="only add LOD levels to this subject file rigged earlier (SUBJECT.glb "
                 "is its unrigged input)")
@@ -139,8 +144,34 @@ stage("cage_train", lambda: tool("cage_train.py", S, "--init", split, "--contain
                                  "--contain-hands", "0.3", "--tag", "contain",
                                  *(["--views", a.views.resolve()] if a.views else []),
                                  *(["--distill"] if a.distill else [])))
-trained, faces = S / "train" / "contain" / "scene.ply", None
-if not a.no_tidy:
+trained, faces, blink, contain = S / "train" / "contain" / "scene.ply", None, None, "poseset_romh16"
+
+
+def rig_face():
+    from b2crig.face import build
+    from b2crig.face.workspace import FaceDir
+    from b2crig.motion import rom
+    shutil.copytree(S / "cages", work / "cages")   # the hair shell replaces one
+    try:
+        d = FaceDir.create(S / "face", S, trained)
+        face, rep = build.build(d)
+        rom.repose(S, contain, "poseset_face", face.body, face)
+        return d, rep
+    except Exception as e:   # noqa: BLE001 — a mask, a robot, a hidden face: the body's rig is still worth having
+        traceback.print_exc()
+        shutil.rmtree(S / "face", ignore_errors=True)
+        shutil.rmtree(S / "cages")
+        shutil.move(work / "cages", S / "cages")
+        (S / "hair.json").unlink(missing_ok=True)
+        print(f"rig_subject: the face could not be rigged, going on without: {e}", flush=True)
+        return None, {"error": f"{type(e).__name__}: {e}"[:400]}
+
+
+if a.face:
+    d, report["face"] = stage("face", rig_face)
+    if d is not None:
+        trained, faces, blink, contain = d.face, d.binding, d.blink, "poseset_face"
+if not a.no_tidy and faces is None:
     tidy = trained.with_name("tidy.ply")
     stage("tidy_splat", lambda: tool("tidy_splat.py", S, trained, tidy))
     trained, faces = tidy, tidy.with_suffix(".alt")
@@ -164,6 +195,8 @@ if a.clip != "none":
         body = MHRBody(S / "mhr.npz", device=a.device)
         with torch.no_grad():
             m = rom.tour(body.body0, body.expr)
+        if blink is not None:
+            m = rom.add_face(m, blink)
         (S / "motions").mkdir(exist_ok=True)
         np.savez(S / "motions" / f"{a.clip}.npz", **m)
         out = a.out.parent / f"{a.clip}.clip.glb"
@@ -177,7 +210,8 @@ def levels():
     tmp = a.out.with_suffix(".nolod.glb")
     a.out.rename(tmp)
     try:
-        r = gltf.levels(tmp, S, a.out, teacher_ply=trained, views=a.views, sides=not a.no_tidy)
+        r = gltf.levels(tmp, S, a.out, teacher_ply=trained, views=a.views, sides=not a.no_tidy,
+                        contain=f"{contain}:1")
     except BaseException:
         tmp.rename(a.out)
         raise

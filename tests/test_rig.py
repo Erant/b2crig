@@ -94,3 +94,15 @@ def test_hair_smoothing_keeps_the_scalp_and_calms_the_shell():
     rough = lambda d: np.linalg.norm(d[:, E[:, 0]] - d[:, E[:, 1]], axis=2).max()
     assert np.abs(smooth[:, th.ravel() < 70]).max() < 1e-6 and np.abs(raw).max() > 0.01
     assert rough(smooth) < rough(raw)
+
+
+def test_the_tour_with_a_face_starts_with_it_and_keeps_the_body():
+    from b2crig.face import anatomy as A
+    from b2crig.motion import rom
+    r = np.random.default_rng(0)
+    m = {"body_params": r.normal(size=(60, 130)).astype(np.float32), "expr": np.zeros((60, 72), np.float32), "fps": 30.0}
+    out = rom.add_face(m, blink=0.9)
+    assert len(out["expr"]) == len(out["gaze"]) == len(out["body_params"]) == 240
+    assert (out["body_params"][:180] == m["body_params"][0]).all() and (out["body_params"][180:] == m["body_params"]).all()
+    assert out["expr"][:120, A.JAW].max() > 0.4 and abs(out["gaze"]).max() > 10
+    assert out["expr"][:, A.BLINK[0]].max() > 0.85 and not out["expr"][0].any() and out["expr"].min() >= 0
