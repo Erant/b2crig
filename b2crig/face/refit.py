@@ -13,6 +13,7 @@ from . import anatomy as A
 from . import splats as S
 from .register import face_centre
 from .rig import FaceRig
+from .seeds import LINING_COLOUR
 from .workspace import FaceDir, render, run_b2ctrain, write_dataset
 
 LENS = Intrinsics(720, 880, 2100.0, 2100.0, 360.0, 440.0)
@@ -114,9 +115,23 @@ def refit(f: dict, rig: FaceRig, d: FaceDir, iters: int = 6000) -> dict:
         g["opacity"] = np.where(anchored, f["opacity"], g["opacity"])
     near = np.linalg.norm(S.xyz(f) - rig.landmarks[A.NOSE_TIP], axis=1) < REFIT_RADIUS
     out = {k: np.where(near, g[k], v) if is_appearance(k) else v.copy() for k, v in f.items()}
+    _line_the_mouth(out, rig)
     _shade_lip_edges(out, rig)
     _calm_outliers(out)
     return {k: v for k, v in out.items() if k not in ("frozen", "anchored")}
+
+
+def _line_the_mouth(f: dict, rig: FaceRig) -> None:
+    """Delivered splats deep in the head that a line of sight through the open mouth can meet. The closed lips hid them,
+    so no view ever corrected their colour (saturated reds were seen): the mouth's dark lining colour instead."""
+    X, mid = S.xyz(f), rig.mouth_centre
+    behind = rig.seam_z(X[:, 0]) - X[:, 2]
+    depth = rig.skin_depth(X, rig.landmarks[A.NOSE_TIP], 0.12, 6, 1e-3, exclude=rig.eye_verts)
+    k = np.nonzero((f["anchored"] == 0) & (f["seg_label"] != A.MOUTH_LOWER) & (depth > 0.010) & (behind > 0.010) & (behind < 0.12)
+                   & (np.linalg.norm(X[:, :2] - mid[:2], axis=1) < 0.03 + 0.35 * behind))[0]
+    S.set_rgb(f, np.tile(np.array(LINING_COLOUR) * 0.45, (len(k), 1)), k)
+    for q in S.rest_keys(f):
+        f[q][k] = 0
 
 
 def _shade_lip_edges(f: dict, rig: FaceRig) -> None:

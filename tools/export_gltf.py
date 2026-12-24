@@ -1,13 +1,14 @@
 """b2crig's steps on the b2c glTF files (~/Projects/b2cgltf/SPEC.md; b2crig/export/gltf.py).
 
-    .venv/bin/python tools/export_gltf.py rig work/<s> [--subject RUN/ply/scene.glb] [--splat PLY] [--out OUT]
+    .venv/bin/python tools/export_gltf.py rig work/<s> [--subject RUN/ply/scene.glb] [--splat PLY]
+        [--faces PLY's .alt] [--out OUT]
     .venv/bin/python tools/export_gltf.py clip work/<s> MOTION.npz[:NAME] ... [--subject RIGGED.glb] [--no-residual]
         [--check-cage NAME=CAGE ...]
     .venv/bin/python tools/export_gltf.py validate FILE ...
 
 rig: enhances b2crunner's unrigged subject file (default: the run's ply/scene.glb, the run from work/subjects.json;
 written by b2crunner) with b2crig's rig into work/<s>/gltf/scene.glb (or --out), so it can be re-run. --splat rigs a
-splat b2crig retrained (it supersedes the delivered one).
+splat b2crig retrained (it supersedes the delivered one); --faces the cage faces tools/tidy_splat.py chose for it.
 clip: writes work/<s>/gltf/<name>.clip.glb per motion. --check-cage compares b2crig's posed cage with an existing
 clip cage file. validate: the Khronos validator check of SPEC 8 (B2C_GLTF_VALIDATOR).
 """
@@ -29,7 +30,7 @@ from b2crig.export import gltf  # noqa: E402
 ap = argparse.ArgumentParser()
 sub = ap.add_subparsers(dest="cmd", required=True)
 r = sub.add_parser("rig"); r.add_argument("subject_dir", type=Path); r.add_argument("--subject", type=Path)
-r.add_argument("--splat", type=Path); r.add_argument("--out", type=Path)
+r.add_argument("--splat", type=Path); r.add_argument("--faces", type=Path); r.add_argument("--out", type=Path)
 c = sub.add_parser("clip"); c.add_argument("subject_dir", type=Path); c.add_argument("motions", nargs="+")
 c.add_argument("--subject", type=Path); c.add_argument("--no-residual", action="store_true")
 c.add_argument("--check-cage", nargs="*", default=[])
@@ -41,7 +42,7 @@ if a.cmd == "rig":
     subj = a.subject or run / "ply" / "scene.glb"
     out = a.out or a.subject_dir / "gltf" / "scene.glb"
     out.parent.mkdir(parents=True, exist_ok=True)
-    print(json.dumps(gltf.rig(subj, a.subject_dir, out, splat_ply=a.splat), indent=1))
+    print(json.dumps(gltf.rig(subj, a.subject_dir, out, splat_ply=a.splat, faces=a.faces), indent=1))
 elif a.cmd == "clip":
     subj = a.subject or a.subject_dir / "gltf" / "scene.glb"
     checks = dict(s.split("=", 1) for s in a.check_cage)

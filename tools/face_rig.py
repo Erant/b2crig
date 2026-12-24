@@ -3,11 +3,13 @@
     .venv/bin/python tools/face_rig.py SUBJECT FACE_DIR [--extra 0.05] [--check]
 
 SUBJECT is b2crunner's subject file (ply/scene.glb) or a b2crig subject directory (work/<subject>). FACE_DIR gets
-face.ply, the splat to use, with the delivered splat's count unless --extra allows a share more; tools/face_drive.py
-animates it. About 2 minutes on a 4070 Ti. How it works and what it cannot do: docs/face-rig.md.
+face.ply, the splat to use, with at most the delivered splat's count unless --extra allows a share more, and binding.alt,
+which goes with it when the arms move; tools/face_drive.py animates the face. About 3 minutes on a 4070 Ti. How it
+works and what it cannot do: docs/face-rig.md.
 """
 import argparse
 import json
+import shutil
 import subprocess
 import sys
 import time
@@ -17,19 +19,23 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from b2crig import subject  # noqa: E402
-from b2crig.face import blink, budget, evaluate, mouth, refit, register, seeds, splats, surgery  # noqa: E402
+from b2crig.face import blink, budget, evaluate, finish, mouth, refit, register, seeds, splats, surgery  # noqa: E402
 from b2crig.face.rig import FaceRig  # noqa: E402
 from b2crig.face.workspace import FaceDir  # noqa: E402
 
 
 def inputs(src: Path, out: Path) -> tuple[Path, Path]:
     """-> subject directory (mhr.npz, cages/), delivered splat"""
-    if src.is_dir():
-        run = Path(json.loads((src.parent / "subjects.json").read_text())[src.name])
-        return src, run / "ply" / "scene.ply"
     work = out / "work" / "input"
     S, splat = work / "subject", work / "run" / "ply" / "scene.ply"
     S.mkdir(parents=True, exist_ok=True)
+    if src.is_dir():   # a copy: the hair shell replaces a cage layer
+        run = Path(json.loads((src.parent / "subjects.json").read_text())[src.name])
+        for name in ("mhr.npz", "layers.json", "hair.json", "stable_faces.npy"):
+            if (src / name).exists():
+                shutil.copy(src / name, S / name)
+        shutil.copytree(src / "cages", S / "cages", dirs_exist_ok=True)
+        return S, run / "ply" / "scene.ply"
     splat.parent.mkdir(parents=True, exist_ok=True)
     subject.mhr_npz(src, S / "mhr.npz")
     subject.splat_ply(src, splat, S / "mhr.npz")
@@ -40,8 +46,8 @@ def inputs(src: Path, out: Path) -> tuple[Path, Path]:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("subject", type=Path)
-    ap.add_argument("out", type=Path, metavar="FACE_DIR")
+    ap.add_argument("subject", type=lambda p: Path(p).resolve())
+    ap.add_argument("out", type=lambda p: Path(p).resolve(), metavar="FACE_DIR")
     ap.add_argument("--extra", type=float, default=0.0, help="splats over the delivered count, as a share of it (0.05 = 5 %%)")
     ap.add_argument("--check", action="store_true", help="measure the result (about a minute more)")
     a = ap.parse_args()
@@ -74,6 +80,8 @@ def main() -> None:
     splats.write_ply(d.dense, dense)
     d.save_meta(blink=stage("blink", blink.closing_amplitude, dense, rig, d))
     face = stage("budget", budget.distill, dense, anchored, rig, d, extra=a.extra)
+    splats.write_ply(d.work / "face_unfinished.ply", face)
+    face = stage("finish", finish.finish, face, rig, d)
     splats.write_ply(d.face, face)
     stage("sheet", evaluate.sheet, rig, d, d.face, d.root / "sheet.png")
     report = {"splats": splats.count(face), "delivered_splats": splats.count(splats.load(d.splat)), "landmarks": landmarks}

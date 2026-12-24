@@ -17,7 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
-from scipy.interpolate import RBFInterpolator
+from scipy.interpolate import LinearNDInterpolator, RBFInterpolator, RegularGridInterpolator
+from scipy.ndimage import gaussian_filter, maximum_filter
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
@@ -27,14 +28,20 @@ from ..rig import layered, lbs
 from ..rig.mhr import MHRBody, Posed
 from . import anatomy as A
 from . import geometry as G
+from . import splats as S
 from .workspace import FaceDir, pose_expressions, render
 
 MAX_LANDMARK_ERR_PX = 8
 MOUTH_ELLIPSE = np.array([0.036, 0.022])   # half axes of the reseeded lip zone, metres
 MOUTH_ELLIPSE_DROP = 0.001                 # its centre sits this far under the seam
 EYE_CAP_RADIUS = 0.0125                    # until the seeds measure it (seeds.fit_eyeball)
+LIP_CLEARANCE = 0.0025                     # teeth and gums stay this far behind the posed lips, metres
+LIP_SLOPE = 0.45                            # of the field that keeps them there
+LIP_SHARE = 0.7                             # of it taken by the lips
 HULL_AZIMUTHS = (-75, -60, -50, -40, -30, -20, 20, 30, 40, 50, 60, 75)
 HULL_LENS = Intrinsics(1000, 1200, 2400.0, 2400.0, 500.0, 600.0)
+
+CROSS = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], bool)
 
 
 @dataclass
@@ -128,8 +135,27 @@ class FaceRig:
         offset = offset + _snap_lid_rims(VR, F, eye_verts, landmarks)
         shift, landmarks, seam = _inside_silhouette(d, V + offset, F, eye_verts, landmarks, seam, log)
         chin = np.nonzero((travel[0] > 0.8 * travel[0].max()) & (V[:, 1] < V[A.SEAM_LOWER_VERTEX, 1] - 0.018))[0]
-        return cls(offset=offset + shift, landmarks=landmarks, seam=seam, upper=upper, region=region, web=web,
-                   eye_verts=eye_verts, chin=chin, blink_travel=travel[1], eye_centre=eye_centre, parts=parts).attach(d, body)
+        rig = cls(offset=offset + shift, landmarks=landmarks, seam=seam, upper=upper, region=region, web=web,
+                  eye_verts=eye_verts, chin=chin, blink_travel=travel[1], eye_centre=eye_centre, parts=parts).attach(d, body)
+        rig._settle_on_skin(S.load(d.splat), log)
+        return rig
+
+    def _settle_on_skin(self, f: dict, log=print) -> None:
+        """Moves the mesh's front back to where the splat is seen to be, mouth and eyes left alone. Landmarks place the
+        cheeks poorly: the mesh floats up to 14 mm in front of them, so the skin there passed for the inside of the head
+        and stayed behind when the face moved."""
+        mid, V = self.mouth_centre, self.verts
+        n = G.vertex_normals(V, self.faces)
+        t = _depth_error(f, next(L for L in self.own if L.name == "face"), mid)(V[:, [1, 0]])
+        t *= np.clip((n[:, 2] - 0.1) / 0.3, 0, 1) * np.clip((V[:, 2] - (mid[2] - 0.075)) / 0.02, 0, 1)
+        t *= G.smoothstep(np.clip((np.sqrt(self.mouth_ellipse(V)) - 1) / 0.6, 0, 1))
+        t *= G.smoothstep(np.clip((np.minimum(*(self.eye_distance(V, s) for s in A.SIDES)) - 0.012) / 0.010, 0, 1))
+        moved = t > 5e-4
+        if moved.any():
+            log(f"rig: {int(moved.sum())} vertices moved back onto the skin, mm p50 / max {np.median(t[moved]) * 1e3:.1f} / {t.max() * 1e3:.1f}")
+        self.offset = self.offset.copy()
+        self.offset[:, 2] -= t
+        self._own = None
 
     # --- measures on it ---
     @property
@@ -238,9 +264,14 @@ class FaceRig:
             n += len(L.verts)
         return out
 
-    def pose(self, posed: Posed, gaze: np.ndarray | None = None) -> np.ndarray:
-        """[T, V, 3] cage vertices for `layers()`. `gaze` [T, 2]: yaw, pitch in degrees."""
+    def pose(self, posed: Posed, gaze: np.ndarray | None = None, hair_fps: float | None = None) -> np.ndarray:
+        """[T, V, 3] cage vertices for `layers()`. `gaze` [T, 2]: yaw, pitch in degrees. `hair_fps`: `posed` is a whole
+        clip at this rate, and the hair shell, if the subject has one (tools/build_hair.py), swings instead of
+        staying rigid with the head."""
         parts = [layered.pose_layers(self.body, posed, self.base).cpu().numpy()]
+        if hair_fps:
+            clip = lambda a, b: Posed(verts=posed.verts[a:b], joints=posed.joints[a:b], rots=posed.rots[a:b])
+            parts[0] = layered.hair_dynamics(self.body, None, None, None, parts[0], self.base, hair_fps, pose_fn=clip)
         Rr, tr = (x.cpu().numpy().astype(float) for x in lbs.relative_transforms(posed, self.body.pose()))
         verts = posed.verts.cpu().numpy().astype(float)
         Rh, th = Rr[:, self.head_joint], tr[:, self.head_joint]
@@ -250,7 +281,10 @@ class FaceRig:
             if L.kind == "skin":     # the body vertex, plus its registration offset turned with the skin
                 idx, w = (x[L.source].cpu().numpy() for x in self.body._topk)
                 R = np.einsum("vk,tvkij->tvij", w, Rr[:, idx])
-                parts.append(verts[:, L.source] + np.einsum("tvij,vj->tvi", R, L.verts - self.body.verts_canon[L.source]))
+                p = verts[:, L.source] + np.einsum("tvij,vj->tvi", R, L.verts - self.body.verts_canon[L.source])
+                parts.append(p)
+                if L.name == "face":     # lips included
+                    skin = p, L.faces[np.linalg.norm(L.verts[L.faces].mean(1) - self.mouth_centre, axis=1) < 0.045]
             elif L.kind == "eye":
                 g = np.zeros((len(verts), 2)) if gaze is None else np.asarray(gaze, float)
                 R = Rotation.from_euler("yx", np.stack([g[:, 0], -g[:, 1]], 1), degrees=True).as_matrix()
@@ -265,7 +299,50 @@ class FaceRig:
                 if L.name == "socket":
                     p = self._rim_to_lips(L, p, head, verts, Rh, th)
                 parts.append(p)
+        self._teeth_behind_skin(parts, *skin, Rh, th)
         return np.concatenate(parts, 1).astype(np.float32)
+
+    def _teeth_behind_skin(self, parts, skin, F, Rh, th) -> None:
+        """Keeps teeth and gums LIP_CLEARANCE behind the posed lips and the skin around them: a wide smile with a closed
+        jaw draws the lower lip in and up over the upper teeth, by up to a centimetre. The lips give way forward by
+        LIP_SHARE of what is missing, teeth and gums back by the rest. Only depth in the head's frame changes, by a field
+        with a gentle slope (LIP_SLOPE): from the front everything stays where it is."""
+        step, half = 0.0005, np.array([0.045, 0.035])
+        size, first = np.ceil(2 * half / step).astype(int), len(parts) - len(self.own)
+        at = [first + i for i, L in enumerate(self.own) if L.name in ("mouth_lower", "mouth_upper")]
+        on_skin = [first + i for i, L in enumerate(self.own) if L.kind == "skin"]
+        k = np.array([(i, j) for i in range(8) for j in range(8 - i)]) / 7
+        bary = np.c_[k, 1 - k.sum(1)]
+        for t in range(len(Rh)):
+            local = lambda P: (P - th[t]) @ Rh[t]
+            cell = lambda P: np.rint((P[:, :2] - self.mouth_centre[:2] + half) / step).astype(int)
+            inside = lambda c: ((c >= 0) & (c < size)).all(1)
+            lip = np.full(size, -np.inf)
+            Q = np.einsum("sk,fkj->fsj", bary, local(skin[t])[F]).reshape(-1, 3)
+            c = cell(Q)
+            ok = inside(c)
+            np.maximum.at(lip, tuple(c[ok].T), Q[ok, 2])
+            lip = np.where(np.isfinite(lip), lip, maximum_filter(lip, 5))   # cells between the samples
+            teeth = [local(parts[i][t]) for i in at]
+            cells = [cell(P) for P in teeth]
+            back = np.zeros(size)
+            for P, c in zip(teeth, cells):
+                ok = inside(c)
+                np.maximum.at(back, tuple(c[ok].T), P[ok, 2] + LIP_CLEARANCE - lip[tuple(c[ok].T)] if ok.any() else 0)
+            back[~np.isfinite(back)] = 0
+            for _ in range(int(np.ceil(back.max() / (LIP_SLOPE * step)))):
+                back = np.maximum(back, maximum_filter(back, footprint=CROSS) - LIP_SLOPE * step)
+            if back.max() == 0:
+                continue
+            back = gaussian_filter(back, 1.0)
+            for i, P, c in zip(at, teeth, cells):
+                ok = inside(c)
+                parts[i][t][ok] -= (1 - LIP_SHARE) * back[tuple(c[ok].T)][:, None] * Rh[t][:, 2]
+            for i in on_skin:
+                P = local(parts[i][t])
+                c = cell(P)
+                k = np.nonzero(inside(c) & (P[:, 2] > self.mouth_centre[2] - 0.045))[0]
+                parts[i][t][k] += LIP_SHARE * back[tuple(c[k].T)][:, None] * Rh[t][:, 2]
 
     def _jaw_transforms(self, verts, Rh):
         """The rigid motion of the chin per frame: what the lower teeth follow."""
@@ -290,6 +367,30 @@ class FaceRig:
 
 
 # --- the steps of FaceRig.build ---
+def _depth_error(f: dict, face: "Layer", mid: np.ndarray, step: float = 0.002) -> RegularGridInterpolator:
+    """(y, x) -> metres the face layer lies in front of the splat's visible surface, smoothed; 0 where unclear."""
+    X, C, o = S.moments(f)
+    near = (o > 0.01) & (np.abs(X[:, 0] - mid[0]) < 0.13) & (np.abs(X[:, 1] - mid[1]) < 0.14) & (X[:, 2] > mid[2] - 0.12)
+    X, C, o = X[near], C[near], o[near]
+    front = np.argsort(-X[:, 2])
+    X, C, o = X[front], C[front], o[front]
+    P = np.linalg.inv(C[:, :2, :2] + np.eye(2) * 1e-10)
+    xs, ys = np.arange(-0.08, 0.0801, step) + mid[0], np.arange(-0.05, 0.0901, step) + mid[1]
+    depth, cover = np.zeros((len(ys), len(xs))), np.zeros((len(ys), len(xs)))
+    for i, y in enumerate(ys):   # straight-ahead rays through the splats, front to back
+        e = np.c_[xs, np.full(len(xs), y)][:, None] - X[None, :, :2]
+        alpha = o * np.exp(-0.5 * np.einsum("tni,nij,tnj->tn", e, P, e))
+        w = np.cumprod(np.c_[np.ones(len(xs)), 1 - alpha], 1)[:, :-1] * alpha
+        cover[i] = w.sum(1)
+        depth[i] = (w * X[:, 2]).sum(1) / cover[i].clip(0.01)
+    k = G.vertex_normals(face.verts, face.faces)[:, 2] > 0.15
+    ahead = LinearNDInterpolator(face.verts[k][:, :2], face.verts[k][:, 2])(*np.meshgrid(xs, ys)) - depth
+    ok = np.isfinite(ahead) & (cover > 0.7) & (ahead > -0.004) & (ahead < 0.018)
+    total, share = gaussian_filter(np.where(ok, ahead, 0), 2.5), gaussian_filter(ok.astype(float), 2.5)
+    ahead = np.where(share > 0.05, total / share.clip(0.05), 0) * np.clip(2 * share, 0, 1)
+    return RegularGridInterpolator((ys, xs), ahead, bounds_error=False, fill_value=0.0)
+
+
 def _surface_z(surface: np.ndarray, P: np.ndarray, k: int, eps: float) -> np.ndarray:
     d, i = cKDTree(surface[:, :2]).query(P[:, :2], k=k)
     w = 1 / (d + eps) ** 2

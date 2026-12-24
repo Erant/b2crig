@@ -76,3 +76,21 @@ def test_cage_file_layout(tmp_path):
     faces = np.frombuffer(raw, np.int32, 6, 64 + 6 * 12).reshape(2, 3)
     assert faces.tolist() == [[0, 1, 2], [3, 5, 4]]
     assert len(raw) == 64 + 6 * 12 + 2 * 12 + 2 * 64 + posed.nbytes
+
+
+def test_hair_smoothing_keeps_the_scalp_and_calms_the_shell():
+    from b2crig.rig import hair as H
+    th, ph = np.meshgrid(np.arange(30, 160, 5.0), np.arange(0, 360, 10.0), indexing="ij")
+    a, b = np.radians(th.ravel()), np.radians(ph.ravel())
+    V = 0.2 * np.stack([np.sin(a) * np.sin(b), np.cos(a), np.sin(a) * np.cos(b)], 1)
+    i = np.arange(th.size).reshape(th.shape)
+    F = np.concatenate([np.stack([i[:-1], i[1:], np.roll(i, -1, 1)[:-1]], -1).reshape(-1, 3),
+                        np.stack([np.roll(i, -1, 1)[:-1], i[1:], np.roll(i, -1, 1)[1:]], -1).reshape(-1, 3)])
+    T = 20
+    R, t = np.tile(np.eye(3), (T, 1, 1)), np.c_[0.05 * np.sin(np.arange(T)), np.zeros((T, 2))]
+    run = lambda n: H.simulate(V, F, th.ravel(), np.full(th.size, 0.2), R, t, 24.0, H.HairParams(smooth=n)) - V - t[:, None]
+    raw, smooth = run(0), run(10)
+    E = H.edges_of(F)
+    rough = lambda d: np.linalg.norm(d[:, E[:, 0]] - d[:, E[:, 1]], axis=2).max()
+    assert np.abs(smooth[:, th.ravel() < 70]).max() < 1e-6 and np.abs(raw).max() > 0.01
+    assert rough(smooth) < rough(raw)

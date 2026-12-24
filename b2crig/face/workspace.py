@@ -5,10 +5,12 @@
       landmarks.npz    3D landmarks on the splat and on the MHR body
       rig.npz          the registered rig (rig.FaceRig)
       face.ply         the deliverable: the splat with a drivable face
+      binding.alt      cage faces some of its splats follow instead of the nearest (rig/armpit.py): b2ctrain's
+                       --alt-binding, `render(..., binding=)`. Needed as soon as the arms move
       dense.ply        the same before the splat budget: the teacher, not for use
       sheet.png        the test expressions, front and side
       drive/<name>/    a driven clip: track.npz, face.b2ccage, cameras.json, frames/
-      work/            intermediate files, safe to delete
+      work/            intermediate files; work/input holds the subject (mhr.npz, cages), the rest is safe to delete
 """
 from __future__ import annotations
 
@@ -67,6 +69,7 @@ class FaceDir:
     landmarks = property(lambda s: s.root / "landmarks.npz")
     rig = property(lambda s: s.root / "rig.npz")
     face = property(lambda s: s.root / "face.ply")
+    binding = property(lambda s: s.root / "binding.alt")
     dense = property(lambda s: s.root / "dense.ply")
     work = property(lambda s: s.root / "work")
     subject = property(lambda s: Path(s.meta["subject"]))
@@ -106,8 +109,9 @@ def run_b2ctrain(args: Sequence, log: Path) -> None:
 
 
 def render(splat: Path, out: Path, K: Intrinsics, poses, names: Sequence[str], *, cage=None,
-           background=GREY, per_view=None) -> list[np.ndarray]:
-    """BGRA uint8 images of `splat` at the poses, rendered into `out`. `cage`: (layers, posed [len(names), V, 3])."""
+           binding: Path | None = None, background=GREY, per_view=None) -> list[np.ndarray]:
+    """BGRA uint8 images of `splat` at the poses, rendered into `out`. `cage`: (layers, posed [len(names), V, 3]).
+    `binding`: the splat's FaceDir.binding, for a cage whose arms move."""
     out.mkdir(parents=True, exist_ok=True)
     write_cameras(out / "cameras.json", K, poses, names, per_view=per_view)
     args = ["render", "--splat", splat, "--cameras", out / "cameras.json", "--output-dir", out,
@@ -115,6 +119,8 @@ def render(splat: Path, out: Path, K: Intrinsics, poses, names: Sequence[str], *
     if cage is not None:
         B.write_cage(out / "cage.b2ccage", cage[0], cage[1], names)
         args += ["--cage", out / "cage.b2ccage", "--cage-max-growth", f"{B.CAGE_MAX_GROWTH:g}"]
+        if binding is not None:
+            args += ["--alt-binding", binding]
     run_b2ctrain(args, out / "render.log")
     return [cv2.imread(str(out / f"{n}.png"), cv2.IMREAD_UNCHANGED) for n in names]
 

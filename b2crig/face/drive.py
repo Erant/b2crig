@@ -51,6 +51,7 @@ def drive(tr: Track, rig: FaceRig, d: FaceDir, out: Path, splat: Path | None = N
     tr.save(out / "track.npz")
     K, poses = cameras(tr, rig, np.load(d.landmarks)["mesh"])
     names = [f"{i:04d}" for i in range(len(poses))]
-    render(splat or d.face, out / "frames", K, poses, names, cage=(rig.layers(), pose(tr, rig, d.blink)))
+    render(splat or d.face, out / "frames", K, poses, names, cage=(rig.layers(), pose(tr, rig, d.blink)),
+           binding=None if splat else d.binding)
     for f in ("cage.b2ccage", "cameras.json"):
         (out / "frames" / f).replace(out / f.replace("cage.", "face."))

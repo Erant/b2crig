@@ -1,7 +1,7 @@
 """Rig a b2crunner subject file in one go: the pipeline's entry point (b2crunner's `rig_subject` step).
 
     .venv/bin/python tools/rig_subject.py SUBJECT.glb CAPTURE_DIR OUT.glb [--work DIR] [--clip rom_tour|none]
-                                          [--views DIR] [--distill] [--levels-for RIGGED.glb]
+                                          [--views DIR] [--distill] [--no-tidy] [--levels-for RIGGED.glb]
 
 CAPTURE_DIR is the run's COLMAP dataset (images/, labels/, cameras.txt, images.txt), the views the delivered splat was
 trained on. When the delivered splat's last training saw other views too (b2crunner's face detailer: close-up clips
@@ -19,8 +19,10 @@ cameras (b2crig/rig/distill.py), so it keeps the splat's colours and only does w
 4. split_joints: hand splats that straddle a finger joint, one child per bone;
 5. cage_train --contain poseset_romh16:1 --contain-hands 0.3: the pose containment fine-tune of the split splat
    against the capture views (random background, no growth);
-6. export_gltf rig --splat: OUT.glb = the subject file with the cage, b2ctrain's binding of the retrained splat and
-   the preview skin (SPEC 5);
+   then tidy_splat: loose splats dropped, colours no view settled redone by Sapiens2 tag, and each splat around the
+   armpits put on its own side (rig/recolour.py, rig/armpit.py; `--no-tidy` skips it);
+6. export_gltf rig --splat: OUT.glb = the subject file with the cage, b2ctrain's binding of the retrained splat (with
+   tidy_splat's faces) and the preview skin (SPEC 5);
 7. export_gltf clip: OUT's folder gets <clip>.clip.glb, a tour of the ROM library's named poses (motion/rom.tour),
    so a player has something to pose it with;
 8. levels (export/gltf.levels, SPEC 4.7): LOD levels of the rigged splat, 100k for <= 960 px and 50k for <= 480 px
@@ -58,6 +60,7 @@ ap.add_argument("--views", type=Path, help="the delivered splat's last training 
 ap.add_argument("--distill", action="store_true", help="the fine-tune's targets are the delivered splat's own renders at "
                 "the training views' cameras (cage_train --distill)")
 ap.add_argument("--no-hands", action="store_true", help="skip the hand refit (stage 0): rig the file's MHR hands as delivered")
+ap.add_argument("--no-tidy", action="store_true", help="skip tidy_splat: rig the fine-tuned splat as it is")
 ap.add_argument("--levels-for", type=Path, help="only add LOD levels to this subject file rigged earlier (SUBJECT.glb "
                 "is its unrigged input)")
 a = ap.parse_args()
@@ -124,7 +127,7 @@ stage("pose_library", lambda: tool("pose_library.py", S, "rom:1500", "--hands", 
 stage("pose_select", lambda: tool("pose_select.py", S, "lib_rom_hands:1", "--k", "16", "--tag", "romh16"))
 if a.levels_for:
     from b2crig.export import gltf as _g
-    report["levels"] = stage("levels", lambda: _g.levels(a.levels_for.resolve(), S, a.out, views=a.views))
+    report["levels"] = stage("levels", lambda: _g.levels(a.levels_for.resolve(), S, a.out, views=a.views, sides=not a.no_tidy))
     report["seconds"] = round(time.time() - t00, 1)
     report["out"] = str(a.out)
     print(json.dumps(report, default=str), flush=True)
@@ -136,13 +139,17 @@ stage("cage_train", lambda: tool("cage_train.py", S, "--init", split, "--contain
                                  "--contain-hands", "0.3", "--tag", "contain",
                                  *(["--views", a.views.resolve()] if a.views else []),
                                  *(["--distill"] if a.distill else [])))
-trained = S / "train" / "contain" / "scene.ply"
+trained, faces = S / "train" / "contain" / "scene.ply", None
+if not a.no_tidy:
+    tidy = trained.with_name("tidy.ply")
+    stage("tidy_splat", lambda: tool("tidy_splat.py", S, trained, tidy))
+    trained, faces = tidy, tidy.with_suffix(".alt")
 a.out.parent.mkdir(parents=True, exist_ok=True)
 
 
 def rig():
     from b2crig.export import gltf
-    return gltf.rig(a.subject_glb, S, a.out, splat_ply=trained)
+    return gltf.rig(a.subject_glb, S, a.out, splat_ply=trained, faces=faces)
 
 
 report["rig"] = stage("rig", rig)
@@ -170,7 +177,7 @@ def levels():
     tmp = a.out.with_suffix(".nolod.glb")
     a.out.rename(tmp)
     try:
-        r = gltf.levels(tmp, S, a.out, teacher_ply=trained, views=a.views)
+        r = gltf.levels(tmp, S, a.out, teacher_ply=trained, views=a.views, sides=not a.no_tidy)
     except BaseException:
         tmp.rename(a.out)
         raise

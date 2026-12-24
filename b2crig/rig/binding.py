@@ -8,10 +8,14 @@ any layer. b2ctrain fit-cage --fit-binding then learns, per splat, which one the
 """
 from __future__ import annotations
 
+import subprocess
+import tempfile
 from pathlib import Path
 
 import numpy as np
 from scipy.spatial import cKDTree
+
+from .. import b2ctrain as B
 
 GROUP = {"pelvis": "torso", "spine0": "torso", "spine1": "torso", "spine2": "torso", "spine3": "torso",
          "neck": "head", "head": "head",
@@ -70,3 +74,44 @@ def read_alt(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     n = int(np.frombuffer(raw, "<i4", 1, 8)[0])
     rec = np.frombuffer(raw, dtype=[("s", "<i4"), ("f", "<i4"), ("w", "<f4")], count=n, offset=12)
     return rec["s"].copy(), rec["f"].copy(), rec["w"].copy()
+
+
+def nearest(fields: dict, layers: list[B.CageLayer], min_conf: float = 0.5) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """b2ctrain's own binding (`render --export-binding`) of a splat, {PLY field: array}, to the canonical cage: face
+    [n] (-1 = unbound), barycentrics [n, 2], offsets [n, 3]."""
+    from ..export.gltf import write_ply
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        write_ply(td / "s.ply", fields)
+        B.write_cage(td / "c.b2ccage", layers, np.concatenate([L.verts for L in layers])[None], ["canonical"])
+        subprocess.run([str(B.B2CTRAIN), "render", "--splat", str(td / "s.ply"), "--cage", str(td / "c.b2ccage"),
+                        "--cage-min-conf", str(min_conf), "--export-binding", str(td / "b.bin")], check=True, capture_output=True)
+        raw = (td / "b.bin").read_bytes()
+    n = int(np.frombuffer(raw, np.int32, 1, 8)[0])
+    assert raw[:8] == b"B2CBIND1" and n == len(fields["x"])
+    return (np.frombuffer(raw, np.int32, n, 12).copy(), np.frombuffer(raw, np.float32, 2 * n, 12 + 4 * n).reshape(n, 2).copy(),
+            np.frombuffer(raw, np.float32, 3 * n, 12 + 12 * n).reshape(n, 3).copy())
+
+
+def on_faces(xyz: np.ndarray, corners: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Points [n, 3] bound to one triangle each [n, 3, 3]: barycentrics [n, 2] of the closest point on it, and the offset
+    from there in the triangle's frame over its size. As b2ctrain's gpu/cage.cu (closest_on_tri, tri_frame)."""
+    a, u, w = corners[:, 0], corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
+    dot = lambda p, q: np.einsum("ij,ij->i", p, q)
+    d1, d2 = dot(u, xyz - a), dot(w, xyz - a)
+    d3, d4 = dot(u, xyz - corners[:, 1]), dot(w, xyz - corners[:, 1])
+    d5, d6 = dot(u, xyz - corners[:, 2]), dot(w, xyz - corners[:, 2])
+    va, vb, vc = d3 * d6 - d5 * d4, d5 * d2 - d1 * d6, d1 * d4 - d3 * d2
+    zero, one = np.zeros(len(xyz)), np.ones(len(xyz))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        cases = [((d1 <= 0) & (d2 <= 0), zero, zero), ((d3 >= 0) & (d4 <= d3), one, zero), ((d6 >= 0) & (d5 <= d6), zero, one),
+                 ((vc <= 0) & (d1 >= 0) & (d3 <= 0), d1 / (d1 - d3), zero), ((vb <= 0) & (d2 >= 0) & (d6 <= 0), zero, d2 / (d2 - d6)),
+                 ((va <= 0) & (d4 >= d3) & (d5 >= d6), 1 - t, t)]
+        b1 = np.select([c[0] for c in cases], [c[1] for c in cases], vb / (va + vb + vc))
+        b2 = np.select([c[0] for c in cases], [c[2] for c in cases], vc / (va + vb + vc))
+    n = np.cross(u, w)
+    twice_area = np.linalg.norm(n, axis=1)
+    e1, n = u / np.linalg.norm(u, axis=1)[:, None], n / twice_area[:, None]
+    d = xyz - (a + u * b1[:, None] + w * b2[:, None])
+    return np.stack([b1, b2], 1), np.stack([dot(e1, d), dot(np.cross(n, e1), d), dot(n, d)], 1) / np.sqrt(twice_area)[:, None]

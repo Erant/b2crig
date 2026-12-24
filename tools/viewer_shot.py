@@ -60,7 +60,7 @@ print(f"{shot.name}: {m['subject']} / {m['clip'] or 'rest pose'} frame {m['frame
       f"{'' if opt.get('residual', True) else ' (plain skinning)'}, {m['width']}x{m['height']}, "
       f"camera at {np.round(m['camera']['position'], 3).tolist()}")
 tmp = Path(tempfile.mkdtemp(dir=work))
-ply, cage, _ = render_inputs(work / m["subject_file"], work / m["clip_file"] if m.get("clip_file") else None, m["frame"],
+ply, cage, alt, _ = render_inputs(work / m["subject_file"], work / m["clip_file"] if m.get("clip_file") else None, m["frame"],
                              tmp, residual=opt.get("residual", True))
 if opt.get("crease"):   # the viewer's crease fade (rig/crease.py): opacity x 0 at value <= radius, x 1 at radius + width
     import b2cgltf
@@ -73,7 +73,12 @@ if opt.get("crease"):   # the viewer's crease fade (rig/crease.py): opacity x 0 
     d = vx.data.copy()
     sg = np.clip(fa / (1 + np.exp(-d["opacity"].astype(np.float64))), 1e-6, 1 - 1e-6)   # the trainer PLY holds the logit
     d["opacity"] = np.where(fa < 1, np.log(sg / (1 - sg)), d["opacity"])
-    PlyData([PlyElement.describe(d[sg * 255 >= 1], "vertex")], text=False).write(str(ply))   # the viewer culls below 1/255
+    keep = sg * 255 >= 1   # the viewer culls below 1/255
+    PlyData([PlyElement.describe(d[keep], "vertex")], text=False).write(str(ply))
+    if alt:
+        from b2crig.rig.binding import read_alt, write_alt
+        i, face, w = read_alt(alt)
+        write_alt(alt, (np.cumsum(keep) - 1)[i[keep[i]]], face[keep[i]], w[keep[i]])
     print(f"crease fade {opt['crease']} + {opt.get('creaseFade', 0.02)} m: {int((fa == 0).sum())} splats gone, {int(((fa > 0) & (fa < 1)).sum())} dimmed")
 cam = {**m["camera"], "name": f"{m['frame']:04d}"}   # the name of render_inputs' one cage frame
 (tmp / "cams.json").write_text(json.dumps({"width": m["width"], "height": m["height"], "cameras": [cam]}))
@@ -89,7 +94,8 @@ for k, sp in enumerate([ply] + a.splat):
     growth = opt.get("maxGrowth") or B.CAGE_MAX_GROWTH
     subprocess.run([str(B.B2CTRAIN), "render", "--splat", str(sp), "--cameras", str(tmp / "cams.json"), "--output-dir", str(od),
                     "--background", ",".join(f"{x:g}" for x in bg),
-                    *(["--cage", str(cage), "--cage-max-growth", f"{growth:g}"] if cage else []), *common, *a.extra.split()], check=True, stdout=subprocess.DEVNULL)
+                    *(["--cage", str(cage), "--cage-max-growth", f"{growth:g}"] if cage else []),
+                    *(["--alt-binding", str(alt)] if alt and k == 0 else []), *common, *a.extra.split()], check=True, stdout=subprocess.DEVNULL)
     x = cv2.imread(str(next(od.glob("*.png"))), cv2.IMREAD_UNCHANGED).astype(np.float32)
     if x.shape[2] == 4:
         al = x[..., 3:] / 255

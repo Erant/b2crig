@@ -26,6 +26,9 @@ SMOOTH_SECONDS = 0.03
 ITERATIONS, POSE_ONLY, IDENTITY_FROM = 60, 12, 15
 LIP_WEIGHT, INNER_LIP_WEIGHT, OUTLINE_WEIGHT = 6.0, 14.0, 0.25   # the face's outline landmarks slide over the skin
 PRIOR, PRIOR_MAIN, PRIOR_WEIGHT = 0.25, 0.6, 3.0
+MAX_EXPRESSION = 1.2                 # MHR's dimensions are activations: one-sided
+SPARSE, SYMMETRIC = 0.1, 3.0         # pulls towards few activations, and towards equal ones left and right
+MIRRORED = 0.8                       # correlation from which two dimensions are each other's mirror image
 IDENTITY_SIGMA, IDENTITY_WEIGHT, LIP_IDENTITY = 0.006, 0.12, 6.0
 RESIDUAL_SCALE = 0.008                # of the face's height
 MIN_FRAMES = 8
@@ -138,6 +141,7 @@ def _solve(m: _LandmarkModel, uv: np.ndarray, centre: np.ndarray, focal: float):
     prior = np.full(A.N_EXPR, PRIOR)
     prior[[A.JAW, *A.SMILE, *A.GRIN, *A.PUCKER, *A.BROW, *A.BLINK]] = PRIOR_MAIN
     prior = PRIOR_WEIGHT / ten(prior) ** 2
+    pairs = torch.as_tensor(_mirror_pairs(m.rest, m.basis), dtype=torch.long, device=dev).reshape(-1, 2).T
     stiff = ten(T * IDENTITY_WEIGHT / IDENTITY_SIGMA ** 2 * np.where(m.is_lip, LIP_IDENTITY, 1.0))
 
     def linearize():
@@ -163,11 +167,23 @@ def _solve(m: _LandmarkModel, uv: np.ndarray, centre: np.ndarray, focal: float):
         AtA += torch.eye(k, dtype=torch.float64, device=dev) * damping[:, None, None]
         if with_expr:
             AtA[:, range(6, k), range(6, k)] += prior
-            g[:, 6:] += prior * e
-        dx = -torch.linalg.solve(AtA, g)
+            g[:, 6:] += prior * e + SPARSE * prior.mean()
+            i, j = pairs + 6
+            pull = SYMMETRIC * prior[pairs[0]]
+            apart = pull * (e[:, pairs[0]] - e[:, pairs[1]])
+            AtA[:, i, i] += pull
+            AtA[:, j, j] += pull
+            AtA[:, i, j] -= pull
+            AtA[:, j, i] -= pull
+            g[:, i] += apart
+            g[:, j] -= apart
+            free = torch.full((T, 6), np.inf, dtype=e.dtype, device=dev)
+            dx = _bounded_step(AtA, g, torch.cat([-free, -e], 1), torch.cat([free, MAX_EXPRESSION - e], 1))
+        else:
+            dx = -torch.linalg.solve(AtA, g)
         R, t = exp_so3(dx[:, :3]) @ R, t + dx[:, 3:6]
         if with_expr:
-            e = (e + dx[:, 6:]).clamp(-0.5, 1.6)
+            e = (e + dx[:, 6:]).clamp(0.0, MAX_EXPRESSION)   # rounding only: the step keeps to the bounds
         if it >= IDENTITY_FROM and it % 3 == 0:
             r, _, JR, _, w = linearize()
             hess = torch.einsum("tnai,tn,tnaj->nij", JR, w, JR) + eye3 * stiff[:, None, None]
@@ -176,6 +192,39 @@ def _solve(m: _LandmarkModel, uv: np.ndarray, centre: np.ndarray, focal: float):
                 identity[[a, b]] = (identity[a] + identity[b]) / 2
     r = linearize()[0]
     return R.cpu().numpy(), t.cpu().numpy(), e.cpu().numpy(), float((r.norm(dim=-1) / H[:, None]).median())
+
+
+def _bounded_step(H: torch.Tensor, g: torch.Tensor, lo: torch.Tensor, hi: torch.Tensor, passes: int = 12) -> torch.Tensor:
+    """[T, k] x minimising x H x / 2 + g x within lo..hi, by a primal-dual active set. Solving first and clamping after
+    lets values near a bound flip from one iteration to the next, and the clip's result then hangs on rounding."""
+    at_lo, at_hi = torch.zeros_like(g, dtype=torch.bool), torch.zeros_like(g, dtype=torch.bool)
+    scale = H.diagonal(dim1=1, dim2=2)
+    eye = torch.eye(g.shape[1], dtype=g.dtype, device=g.device)
+    for _ in range(passes):
+        held = at_lo | at_hi
+        value = torch.where(at_lo, lo, torch.where(at_hi, hi, torch.zeros_like(g)))
+        rhs = torch.where(held, value, -g - (H @ value[..., None])[..., 0])
+        both_free = (~held[:, :, None] & ~held[:, None, :]).to(H.dtype)
+        x = torch.linalg.solve(H * both_free + eye * held[:, None, :], rhs)
+        push = -((H @ x[..., None])[..., 0] + g) * held / scale      # what the bound holds back, as a step
+        now_lo, now_hi = push + x < lo, push + x > hi
+        now_lo |= at_lo & (push < 0)
+        now_hi |= at_hi & (push > 0)
+        if torch.equal(now_lo, at_lo) and torch.equal(now_hi, at_hi):
+            break
+        at_lo, at_hi = now_lo, now_hi
+    return x.clamp(lo, hi)
+
+
+def _mirror_pairs(rest: np.ndarray, basis: np.ndarray) -> list[tuple[int, int]]:
+    """The expression dimensions that are each other's mirror image, by the landmarks' motion. One view of a turned head
+    hardly tells them apart, and noise then makes a crooked mouth."""
+    flip = np.array([-1.0, 1.0, 1.0])
+    partner = cKDTree(rest).query(rest * flip)[1]
+    unit = lambda B: B.reshape(-1, B.shape[2]) / np.linalg.norm(B.reshape(-1, B.shape[2]), axis=0).clip(1e-9)
+    C = unit(basis).T @ unit(basis[partner] * flip[None, :, None])
+    best, sure = C.argmax(1), C.max(1) > MIRRORED
+    return [(i, int(j)) for i, j in enumerate(best) if sure[i] and i < j and best[j] == i]
 
 
 def _closure(score: np.ndarray) -> np.ndarray:

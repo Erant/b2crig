@@ -143,6 +143,7 @@ def _head_model(dims=(A.JAW, *A.SMILE, *A.PUCKER)):
 def test_solver_recovers_pose_and_jaw(monkeypatch):
     # with the actor's offsets free, part of a clip's mean expression goes into them: held here, the answer is unique
     monkeypatch.setattr(track, "IDENTITY_WEIGHT", 1e6)
+    monkeypatch.setattr(track, "SPARSE", 0.0)   # it shrinks what it recovers, by design
     m, T, focal, centre = _head_model(), 12, 1500.0, np.array([360.0, 640.0])
     jaw = 0.5 + 0.5 * np.sin(np.linspace(0, 6, T))
     R = Rotation.from_euler("yx", np.c_[np.linspace(-20, 20, T), np.linspace(-5, 5, T)], degrees=True).as_matrix() @ W.GL
@@ -213,3 +214,50 @@ def test_open_refuses_a_directory_that_is_not_a_face(tmp_path):
     (tmp_path / "face.json").write_text(json.dumps({"subject": "x", "splat": "y"}))
     with pytest.raises(FileNotFoundError):
         W.FaceDir.open(tmp_path)
+
+
+def test_teeth_stay_behind_a_lip_that_sinks_into_them():
+    from types import SimpleNamespace
+    from b2crig.face import rig as FR
+    x, y = np.meshgrid(np.linspace(-0.04, 0.04, 41), np.linspace(-0.03, 0.03, 31))
+    i = np.arange(31 * 41).reshape(31, 41)
+    F = np.concatenate([np.stack([i[:-1, :-1], i[:-1, 1:], i[1:, 1:]], -1).reshape(-1, 3),
+                        np.stack([i[:-1, :-1], i[1:, 1:], i[1:, :-1]], -1).reshape(-1, 3)])
+    flat = np.c_[x.ravel(), y.ravel(), np.zeros(x.size)]
+    teeth = np.stack(np.meshgrid(np.linspace(-0.02, 0.02, 30), np.linspace(-0.004, 0.004, 9), [-0.005]), -1).reshape(-1, 3)
+    skin = np.stack([flat, flat - [0, 0, 0.009]])                    # at rest; then 4 mm behind the teeth
+    R = np.stack([np.eye(3), Rotation.random(random_state=5).as_matrix()])
+    t = np.array([[0, 0, 0], [0.3, 1.0, -0.2]])
+    world = lambda P: np.einsum("tij,tvj->tvi", R, P) + t[:, None]
+    own = [SimpleNamespace(name="face", kind="skin"), SimpleNamespace(name="mouth_upper", kind="mouth")]
+    parts = [world(skin), world(np.stack([teeth, teeth]))]
+    before = [p.copy() for p in parts]
+    FR.FaceRig._teeth_behind_skin(SimpleNamespace(own=own, mouth_centre=np.zeros(3)), parts, before[0], F, R, t)
+    assert all(np.array_equal(p[0], b[0]) for p, b in zip(parts, before))   # clear at rest: untouched
+    lip, tooth = [(p[1] - t[1]) @ R[1] for p in parts]
+    assert np.allclose(lip[:, :2], flat[:, :2]) and np.allclose(tooth[:, :2], teeth[:, :2])   # depth only
+    over = (np.abs(flat[:, 0]) < 0.018) & (np.abs(flat[:, 1]) < 0.0045)
+    assert lip[over, 2].min() - tooth[:, 2].max() > 0.8 * FR.LIP_CLEARANCE
+
+
+def test_background_splats_take_their_neighbours_label():
+    from b2crig.face import surgery
+    f = _splats(40)
+    f["x"][:20] += 1.0
+    f["seg_label"] = np.r_[np.full(20, 6.0), np.full(20, 13.0)].astype(np.float32)
+    f["seg_label"][[3, 30]] = A.HEAD_RIGID
+    surgery._name_background(f)
+    assert (f["seg_label"][:20] == 6).all() and (f["seg_label"][20:] == 13).all()
+
+
+def test_bounded_step_meets_the_optimality_conditions():
+    r = np.random.default_rng(3)
+    A = r.normal(size=(20, 30, 12))
+    H, g = torch.as_tensor(np.einsum("tni,tnj->tij", A, A)), torch.as_tensor(r.normal(0, 20, (20, 12)))
+    lo, hi = torch.full_like(g, -0.2), torch.full_like(g, 0.4)
+    lo[:, :3], hi[:, :3] = -np.inf, np.inf
+    x = track._bounded_step(H, g, lo, hi, passes=40)
+    grad = (H @ x[..., None])[..., 0] + g
+    low, high = x <= lo + 1e-12, x >= hi - 1e-12
+    assert low.any() and high.any() and (x >= lo).all() and (x <= hi).all()
+    assert grad[~low & ~high].abs().max() < 1e-8 and (grad[low] >= -1e-8).all() and (grad[high] <= 1e-8).all()

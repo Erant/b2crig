@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +23,7 @@ from b2cgltf.b2crig import clip as GC
 from b2cgltf.b2crig import rig as GR
 
 from .. import b2ctrain as B
+from ..rig import binding
 
 TOOL = "b2crig export/gltf.py"
 
@@ -101,28 +101,32 @@ def _gate_layer_labels(fields: dict, layers: list[GR.Layer], min_conf: float) ->
 def b2ctrain_binding(splat_fields: dict, layers: list[GR.Layer], body_verts: np.ndarray, min_conf: float) -> GR.Binding:
     """b2ctrain's own binding (`render --export-binding`) of the splat to the canonical cage."""
     splat_fields = _gate_layer_labels(splat_fields, layers, min_conf)
-    with tempfile.TemporaryDirectory() as td:
-        td = Path(td)
-        write_ply(td / "s.ply", splat_fields)
-        cl = [B.CageLayer(L.name, body_verts if i == 0 else L.verts, L.faces, L.classes) for i, L in enumerate(layers)]
-        V0 = np.concatenate([c.verts for c in cl])
-        B.write_cage(td / "c.b2ccage", cl, V0[None], ["canonical"])
-        subprocess.run([str(B.B2CTRAIN), "render", "--splat", str(td / "s.ply"), "--cage", str(td / "c.b2ccage"),
-                        "--cage-min-conf", str(min_conf), "--export-binding", str(td / "b.bin")], check=True, capture_output=True)
-        raw = (td / "b.bin").read_bytes()
-    n = int(np.frombuffer(raw, np.int32, 1, 8)[0])
-    assert raw[:8] == b"B2CBIND1" and n == len(splat_fields["x"])
-    o = 12
-    face = np.frombuffer(raw, np.int32, n, o).copy(); o += 4 * n
-    bary = np.frombuffer(raw, np.float32, 2 * n, o).reshape(n, 2).copy(); o += 8 * n
-    off = np.frombuffer(raw, np.float32, 3 * n, o).reshape(n, 3).copy()
-    return GR.Binding(face, bary, off)
+    return GR.Binding(*binding.nearest(splat_fields, _trainer_layers(layers, body_verts), min_conf))
 
 
-def rig(subject_glb: Path, S: Path, out: Path, *, splat_ply: Path | None = None, min_conf: float = 0.5,
-        render: dict | None = None) -> dict:
+def _trainer_layers(layers: list[GR.Layer], body_verts: np.ndarray) -> list[B.CageLayer]:
+    return [B.CageLayer(L.name, body_verts if i == 0 else L.verts, L.faces, L.classes) for i, L in enumerate(layers)]
+
+
+def rebind(bind: GR.Binding, fields: dict, layers: list[GR.Layer], body_verts: np.ndarray, splat: np.ndarray,
+           face: np.ndarray) -> GR.Binding:
+    """`bind` with the splats `splat` on the cage faces `face` (rig/armpit.py's choice) instead."""
+    cl = _trainer_layers(layers, body_verts)
+    first = np.cumsum([0] + [len(c.verts) for c in cl])
+    F = np.concatenate([np.asarray(c.faces) + o for c, o in zip(cl, first)])
+    V = np.concatenate([c.verts for c in cl]).astype(np.float64)
+    xyz = np.stack([fields[k] for k in "xyz"], 1).astype(np.float64)
+    out = GR.Binding(bind.face.copy(), bind.barycentric.copy(), bind.offset.copy(), bind.alt)
+    out.face[splat] = face
+    out.barycentric[splat], out.offset[splat] = binding.on_faces(xyz[splat], V[F[face]])
+    return out
+
+
+def rig(subject_glb: Path, S: Path, out: Path, *, splat_ply: Path | None = None, faces: Path | None = None,
+        min_conf: float = 0.5, render: dict | None = None) -> dict:
     """Enhance a subject file with b2crig's rig (SPEC 5). `splat_ply`: a splat b2crig retrained (then it supersedes
-    b2crunner's); default = rig the delivered splat."""
+    b2crunner's); default = rig the delivered splat. `faces`: that splat's binding.alt (tools/tidy_splat.py), the cage
+    faces some of its splats follow instead of the nearest."""
     from ..rig import layered
     from ..rig.mhr import MHRBody
     doc = b2cgltf.load(subject_glb)
@@ -145,6 +149,9 @@ def rig(subject_glb: Path, S: Path, out: Path, *, splat_ply: Path | None = None,
         fields = read.to_trainer_ply_fields(read.splat(doc, doc.node_index("b2c_splat")))
         extra = {}
     bind = b2ctrain_binding(fields, layers, bverts, min_conf)
+    if faces is not None:
+        splat, face, _ = binding.read_alt(faces)
+        bind = rebind(bind, fields, layers, bverts, splat, face)
     rnd = {"maxGrowth": B.CAGE_MAX_GROWTH, "fadeStart": 0.0, "fadeEnd": 0.0, "fillStart": 0.0, "fillEnd": 0.0,
            "minConf": min_conf, **(render or {})}
     res = GR.enhance(doc, w, layers, bind, render=rnd, retrained_splat=fields if splat_ply is not None else None,
@@ -169,13 +176,15 @@ def file_cage_layers(doc: b2cgltf.Document) -> tuple[list[GR.Layer], np.ndarray]
 
 
 def levels(rigged_glb: Path, S: Path, out: Path, *, teacher_ply: Path | None = None, views: Path | None = None,
-           levels: tuple = LEVELS, contain: str = "poseset_romh16:1", contain_hands: float = 0.3) -> dict:
+           levels: tuple = LEVELS, contain: str = "poseset_romh16:1", contain_hands: float = 0.3,
+           sides: bool = False) -> dict:
     """Append LOD levels of the rigged splat to a rigged subject file (SPEC 4.7, 5.3). Per level: b2ctrain lod-merge
     with the file's cage (K = LEVEL_K, the binding's min conf), then cage_train's pose containment fine-tune distilled
     against the full rigged splat with its own alpha (--teacher --distill-alpha render), then b2ctrain's binding to the
     file's cage. `S` is the subject's work dir (cage_train's: mhr.npz, layers, clips/<contain>), rebuilt for this
     subject; its cage must be the file's. `teacher_ply`: the rigged splat as cage_train wrote it (default: the
-    file's current splat). A level the base is not bigger than is skipped."""
+    file's current splat). A level the base is not bigger than is skipped. `sides`: the levels' armpits are bound by
+    rig/armpit.py, as the base's."""
     doc = b2cgltf.load(rigged_glb)
     rig = doc.extension(GR.RIG)
     if rig is None:
@@ -190,9 +199,10 @@ def levels(rigged_glb: Path, S: Path, out: Path, *, teacher_ply: Path | None = N
     min_conf = float(rig["render"].get("minConf", 0.5))
     layers, bverts = file_cage_layers(doc)
     # S's cage is what cage_train contains against: it must be the file's
-    from ..rig import layered
+    from ..rig import armpit, layered
     from ..rig.mhr import MHRBody
-    s_layers, _ = cage_layers(doc, MHRBody(S / "mhr.npz"), layered.load_layers(S))
+    body, base_layers = MHRBody(S / "mhr.npz"), layered.load_layers(S)
+    s_layers, _ = cage_layers(doc, body, base_layers)
     sv = np.concatenate([bverts] + [L.verts for L in s_layers[1:]])
     fv = GR.cage(doc).verts
     if sv.shape != fv.shape or np.abs(sv - fv).max() > 1e-3:
@@ -227,6 +237,9 @@ def levels(rigged_glb: Path, S: Path, out: Path, *, teacher_ply: Path | None = N
         lv = PlyData.read(str(S / "train" / tag / "scene.ply"))["vertex"]
         fields = {k: np.asarray(lv[k], np.float32) for k in lv.data.dtype.names if not k.startswith(("ev_", "open_", "cage_"))}
         bind = b2ctrain_binding(fields, layers, bverts, min_conf)
+        if sides:
+            face = armpit.sides(fields, body, _trainer_layers(layers, bverts), base_layers).face
+            bind = rebind(bind, fields, layers, bverts, np.flatnonzero(face >= 0), face[face >= 0])
         node = GR.add_level(doc, w, bind, name=f"b2crig_splat_lod{len(made) + 1}", splat_fields=fields)
         made.append({"node": node, "maxScreenHeightPx": h,
                      "method": f"b2ctrain lod-merge K={LEVEL_K} + cage_train --distill --distill-alpha render --contain {contain}"})
@@ -239,15 +252,16 @@ def levels(rigged_glb: Path, S: Path, out: Path, *, teacher_ply: Path | None = N
 
 
 def render_inputs(subject_glb: Path, clip_glb: Path | None, frame: int, out: Path, *, residual: bool = True
-                  ) -> tuple[Path, Path | None, dict]:
+                  ) -> tuple[Path, Path | None, Path | None, dict]:
     """b2ctrain's inputs for one frame of a clip file (None = the rest pose): the current splat as a trainer PLY and a
-    one-frame .b2ccage (SPEC 7.2 steps 1-2), written to out/. Returns (ply, cage, the rig's render settings); a subject
-    b2crig has not rigged gives no cage (the splat renders as delivered)."""
+    one-frame .b2ccage (SPEC 7.2 steps 1-2), written to out/. Returns (ply, cage, the file's own binding for b2ctrain's
+    --alt-binding, the rig's render settings); a subject b2crig has not rigged gives no cage and no binding (the splat
+    renders as delivered)."""
     doc = b2cgltf.load(subject_glb)
     out.mkdir(parents=True, exist_ok=True)
     write_ply(out / "splat.ply", read.to_trainer_ply_fields(read.splat(doc, read.current_splat(doc))))
     if doc.extension(GR.RIG) is None:
-        return out / "splat.ply", None, {}
+        return out / "splat.ply", None, None, {}
     cg = GR.cage(doc)
     V = cg.verts
     if clip_glb is not None:
@@ -262,7 +276,10 @@ def render_inputs(subject_glb: Path, clip_glb: Path | None, frame: int, out: Pat
                           cg.faces[m["faceOffset"]:m["faceOffset"] + m["faceCount"]] - m["vertexOffset"], m["classes"])
               for m in cg.layers]
     B.write_cage(out / "frame.b2ccage", layers, V[None], [f"{frame:04d}"])
-    return out / "splat.ply", out / "frame.b2ccage", cg.render
+    face = GR.binding(doc).face
+    bound = np.flatnonzero(face >= 0)
+    binding.write_alt(out / "binding.alt", bound, face[bound], 1.0)
+    return out / "splat.ply", out / "frame.b2ccage", out / "binding.alt", cg.render
 
 
 def read_body(doc: b2cgltf.Document) -> np.ndarray:

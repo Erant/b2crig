@@ -39,6 +39,8 @@ class HairParams:
     substeps: int = 4
     edge_iters: int = 4
     collide_margin: float = 0.006
+    smooth: int = 0              # Laplacian passes over the shell on its motion relative to the head: long hair moves in
+                                 # locks, not cell by cell (each splat turns with its own triangle)
     extra: dict = field(default_factory=dict)
 
 
@@ -193,11 +195,19 @@ def simulate(V0: np.ndarray, F: np.ndarray, theta: np.ndarray, r: np.ndarray, he
                 _, ii = tree.query(y)
                 sd = np.einsum("ij,ij->i", y - body_verts[f][ii], body_normals[f][ii])
                 pen = np.minimum(sd - floor, 0.0)
-                y -= pen[:, None] * body_normals[f][ii]
+                y -= (w_free * pen)[:, None] * body_normals[f][ii]   # the scalp stays pinned
             v = (y - x) / dt
             x = y
         if n >= preroll:
             out[f] = x
+    if p.smooth:
+        W = np.concatenate([E, E[:, ::-1]])
+        local = np.einsum("tji,tvj->tvi", head_R, out - tgt)
+        for _ in range(p.smooth):
+            acc = np.zeros_like(local)
+            np.add.at(acc, (slice(None), W[:, 0]), local[:, W[:, 1]])
+            local += 0.6 * w_free[:, None] * (acc / np.maximum(deg, 1)[:, None] - local)
+        out = tgt + np.einsum("tij,tvj->tvi", head_R, local)
     return out.astype(np.float32)
 
 
@@ -207,3 +217,14 @@ def save_shell(subject: Path, shell: dict, body) -> None:
     _, bi = cKDTree(body.verts_canon).query(shell["V"])
     np.savez(Path(subject) / "cages" / "hair_offset.npz", V=shell["V"], F=shell["F"], body_index=bi,
              theta=shell["theta"], phi=shell["phi"], r=shell["r"], rigid_joint=np.int64(HEAD))
+
+
+def headwear(f: dict, body) -> np.ndarray:
+    """[N] bool: apparel and glasses that sit on the head or in the hair. Bound to the hair shell they keep with it."""
+    X, tag = np.stack([f[k] for k in "xyz"], 1).astype(float), np.rint(f["seg_label"]).astype(int)
+    strands = X[(tag == 4) & (f["opacity"] > math.log(0.25))]        # opacity over 0.2
+    if not len(strands):
+        return np.zeros(len(X), bool)
+    J = body.joints_canon
+    return (np.isin(tag, (1, 2)) & ((X[:, 1] > J[JOINT["neck"], 1]) | (cKDTree(strands).query(X)[0] < 0.02))
+            & (np.linalg.norm(X - J[HEAD], axis=1) < 0.35))

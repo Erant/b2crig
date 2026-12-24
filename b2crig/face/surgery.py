@@ -3,6 +3,7 @@ the lips and eyeballs carry their own labels."""
 from __future__ import annotations
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 from . import anatomy as A
 from . import geometry as G
@@ -20,9 +21,18 @@ def separate(f: dict, rig: FaceRig, log=print) -> dict:
     f = dict(f, seg_label=np.rint(f["seg_label"]))
     f.setdefault("seg_conf", np.ones(S.count(f), np.float32))
     n = S.count(f)
+    _name_background(f)
     f = _eyes(_lips(f, rig), rig)
     log(f"  cut along lips and lids: {n} -> {S.count(f)} splats")
     return f
+
+
+def _name_background(f: dict) -> None:
+    """Sapiens' background label is this package's HEAD_RIGID: a hand's splats that carry it would ride on the skull.
+    They take the label of the nearest named splat."""
+    X, none = S.xyz(f), f["seg_label"] == A.HEAD_RIGID
+    if none.any() and not none.all():
+        f["seg_label"][none] = f["seg_label"][~none][cKDTree(X[~none]).query(X[none])[1]]
 
 
 def _lips(f: dict, rig: FaceRig) -> dict:

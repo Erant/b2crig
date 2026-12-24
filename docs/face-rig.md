@@ -11,7 +11,8 @@ diffusion pass and by default without a single extra splat.
 
 `SUBJECT` is b2crunner's `ply/scene.glb` or a `work/<subject>` directory. Use `FACE_DIR/face.ply`; what else is in there
 is listed in `b2crig/face/workspace.py`. From Python: `FaceDir.open`, `FaceRig.load`, then `rig.layers()` and
-`rig.pose(posed, gaze)` give the cage for any MHR pose, body included.
+`rig.pose(posed, gaze, hair_fps)` give the cage for any MHR pose, body included. Render it with
+`workspace.render(..., binding=d.binding)`: without `binding.alt` the armpits tear when the arms go up.
 
 MediaPipe runs in another interpreter when b2crig's own has none:
 
@@ -24,7 +25,8 @@ MediaPipe runs in another interpreter when b2crig's own has none:
 
 1. **register**: MediaPipe finds the same landmarks on renders of the splat and of the MHR body; the 3D differences move
    MHR's face onto the splat, rigidly, then as a smooth warp, then inside the splat's own outline.
-2. **rig**: the cage's face layer is split at the lips; eyeballs, and ICT-FaceKit's teeth, gums and socket, get layers.
+2. **rig**: the mesh's cheeks and brow, up to 14 mm in front of the splat's visible skin, are moved back onto it; else
+   that skin counts as the inside of the head and creases when the face moves. The cage's face layer is split at the lips; eyeballs, and ICT-FaceKit's teeth, gums and socket, get layers.
 3. **surgery**: splats that span the lips or an eye's contour are cut in two (truncated-Gaussian moments).
 4. **seeds**, **mouth**: small opaque splats replace the lips, lids and eyeballs and fill the mouth.
 5. **refit**: deep splats that would show through the openings go; opacity and colour are refitted to the delivered
@@ -32,11 +34,34 @@ MediaPipe runs in another interpreter when b2crig's own has none:
 6. **blink**: how far this subject's lids must be driven until the eyeballs are gone.
 7. **budget**: the seeds are merged (`b2ctrain lod-merge`) and trained with the head's own splats at a fixed count, on
    neutral views of the delivered splat and expression views of the dense one. This is `face.ply`.
+8. **finish** (`face/finish.py`): the whole splat made fit for a moving body, see below.
 
 Merging without step 7's training is 15 dB worse in the mouth. Below 200 px of face height the budgeted face is closer to
 a downsampled large render than the dense one, whose small splats alias.
 
+## Poses the capture never showed
+
+A driven body uncovers what the capture's pose hid. `finish` uses these modules on the face rig's splat;
+`tools/rig_subject.py` uses the same ones through `tools/tidy_splat.py`, and puts the result in the subject file.
+
+- `rig/recolour.py`: a splat no view settled (unseen, stained by a neighbour, under the hair, inside the mouth, behind the
+  arm) takes a colour seen nearby on the same Sapiens2 tag. No colour or garment is named.
+- `rig/armpit.py`: in an A pose the arm and the flank nearly touch, and the nearest cage face is often the other one's. Each
+  splat gets a side: from the tags where they tell, from distance, the sleeve's and the flank's own colours and its
+  neighbours where they do not (a vest, a shirt and its sleeves are all Upper Clothing). It then follows the nearest face
+  of that side which does not stretch when the arms go up.
+- `rig/hair.py`: hair and headwear share a shell that hangs from the head (face rig only).
+
+Against the splat before it, the rest pose changes by 38-42 dB on four clothed subjects and 35 dB on one with long
+loose hair, whose hidden strands were the worst.
+
+The tracker holds expressions to one side, few at a time and even left to right. Each step is solved within those bounds:
+clamping afterwards let landmarks move up to 13 mm for a rounding error in the input.
+
 ## Measured
+
+Before step 8 and the tracker's bounds were added:
+
 
 `--check` prints these. Three subjects at the delivered count (`--extra 0`):
 
@@ -60,6 +85,8 @@ Driven by another person (two generated clips, A and B): lip opening r 0.92-0.96
 - The detector loses the actor's face beyond about 40 degrees of yaw; those frames are interpolated.
 - Untested: real footage (the clips were generated) and small faces, as in a full-body video.
 - The teeth, gums and tongue are generic. The tongue does not move.
+- One garment for sleeve and flank leaves the armpit to distance alone, and faint streaks can remain. What no view saw is
+  a plausible colour, not detail. Smiles come out smaller than the actor's.
 - Not connected yet: `tools/retarget_video.py` (body motion; it holds the expression constant) and the glTF export.
   b2crunner does not call the face rig.
 

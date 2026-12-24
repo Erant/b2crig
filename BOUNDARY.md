@@ -31,6 +31,7 @@ file writers and shared constants live in `b2crig/b2ctrain.py`.
 | Cage file `B2CCAGE1` (layers, canonical and posed vertices) | `b2ctrain.write_cage`, `rig/layered.py`, `rig/cage.py` | `--cage`; format in `src/gpu/cage.h` |
 | Opening gate θ (`B2COPEN1` section of the cage) | `rig/open_gate.py` (`python -m b2crig.rig.open_gate CAGE`); `b2ctrain.render` adds it when the ply has `open_*` | `--cage-open`, render |
 | Dual binding `B2CALT01` | `rig/binding.py`, `tools/fit_binding.py` | `--alt-binding`, `fit-cage --fit-binding` |
+| Armpit sides, as a dual binding of weight 1 | `rig/armpit.py`, `tools/tidy_splat.py`, `face/finish.py` | `--alt-binding` |
 | Containment cameras + interior mask | `rig/contain.py` (`write_contain`), used by `tools/cage_train.py --contain` | `--pose-contain-cameras`, `--pose-contain-exclude` |
 | fit-cage label groups | `b2ctrain.FIT_GROUPS` / `fit_groups_args()`; every fit-cage call passes them | `fit-cage --groups` (b2ctrain has no default) |
 | Pose sets for the containment and stretch losses | `tools/pose_select.py`, `motion/` | the cage's extra frames |
@@ -45,7 +46,7 @@ b2ctrain returns: the trained ply (`seg_label`, `open_*`, `b2c.*` header), the `
 
 One glTF file per subject in the b2c format (`~/Projects/b2cgltf/SPEC.md`; the package `b2cgltf` owns the layout
 and rules). b2crunner writes the subject file; `tools/export_gltf.py rig` enhances it in place with b2crig's cage,
-b2ctrain's binding (`render --export-binding`) and a preview skin (SPEC 5), and `tools/export_gltf.py clip` writes one
+b2ctrain's binding (`render --export-binding`; `rig/armpit.py`'s faces where it chose others) and a preview skin (SPEC 5), and `tools/export_gltf.py clip` writes one
 `<name>.clip.glb` per motion: skeletal animation plus the residual from plain skinning to b2crig's posed cage (SPEC 6).
 b2crig's side of the code is `b2crig/export/gltf.py`. b2cviewer reads these files.
 

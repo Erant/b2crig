@@ -29,6 +29,8 @@ THICKNESS = 0.12e-3
 HIDDEN_OPACITY = 3.0          # logit
 POSES = ("jaw50", "jaw100", "grin", "blink", "ee")
 LINING_COLOUR = (0.36, 0.13, 0.12)
+UNDER_TOP = 0.026          # the opaque layer under the skin ends this far above the mouth
+LAYERS = 8                 # its splats that overlap at a point
 SURFACE_LABEL = {"face": A.LID, "lip_lower": A.LIP_LOWER, "lip_upper": A.LIP_UPPER}
 IRIS_RADIUS = (5.2, 6.4)      # mm
 
@@ -239,12 +241,16 @@ def _layer_below(like, rig, look, surf: _Surface, lining: bool) -> dict:
                  & (c[:, 1] > mid[1] - 0.034) & (c[:, 2] > mid[2] - 0.040) & (surf.facing > 0.35))
         spacing, depth, sigma, thick, opacity = 1.1e-3, 0.0026, 1.0e-3, 0.25e-3, 0.98
     else:
-        where = ((rig.mouth_ellipse(c) > 0.88) & (rig.mouth_ellipse(c, 1.9) < 1) & (c[:, 1] < mid[1] + 0.022)
+        where = ((rig.mouth_ellipse(c) > 0.88) & (rig.mouth_ellipse(c, 1.9) < 1) & (c[:, 1] < mid[1] + UNDER_TOP)
                  & (c[:, 2] > mid[2] - 0.045) & (surf.facing > 0.25))
         spacing, depth, sigma, thick, opacity = 0.9e-3, 0.0016, 0.8e-3, 0.2e-3, 0.97
     P, R, _, _ = surf.sample(where, spacing)
     outward = R[:, :, 2] * np.sign(R[:, 2, 2])[:, None]
     colour = np.tile(LINING_COLOUR, (len(P), 1)) if lining else look(P)
+    if not lining:     # what LAYERS overlapping splats cover together falls smoothly to nothing: an edge would show as a line
+        cover = np.minimum(np.clip((1 - rig.mouth_ellipse(P, 1.9)) / 0.29, 0, 1), np.clip((mid[1] + UNDER_TOP - P[:, 1]) / 0.012, 0, 1))
+        cover = cover * cover * (3 - 2 * cover)
+        opacity = np.maximum(1 - (1 - 0.995 * cover) ** (1 / LAYERS), 0.002) * np.where(cover > 0.999, opacity / (1 - 0.005 ** (1 / LAYERS)), 1)
     f = make(like, P - outward * depth, R, sigma, thick, colour, opacity, SURFACE_LABEL[surf.name])
     f["frozen"][:] = float(lining)
     return f
